@@ -1,0 +1,195 @@
+{
+  "name": "RFP Evaluation with Supabase Storage",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evaluate-rfp",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-evaluate",
+      "name": "Webhook: Evaluate RFP",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "rfp-evaluate-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// RFP Evaluation Scoring Logic\nconst rfp = $input.item.json.body.rfp;\nconst criteria = $input.item.json.body.criteria;\nconst agencyProfile = $input.item.json.body.agency_profile || {};\n\nlet score = 0;\nconst reasons = [];\nconst breakdown = {};\n\n// Budget scoring (0-20 points)\nlet budgetScore = 0;\nconst budget = parseInt(rfp.budget);\nconst minBudget = parseInt(criteria.min_budget);\nconst maxBudget = parseInt(criteria.max_budget);\n\nif (budget >= minBudget && budget <= maxBudget) {\n  budgetScore = 20;\n  reasons.push(\"✅ Budget is within target range.\");\n} else if (Math.abs(budget - maxBudget) / maxBudget <= 0.1) {\n  budgetScore = 10;\n  reasons.push(\"🔸 Budget is slightly above range.\");\n} else {\n  reasons.push(\"❌ Budget is outside acceptable range.\");\n}\nbreakdown['Budget'] = budgetScore;\nscore += budgetScore;\n\n// Timeline scoring (0-15 points)\nlet timelineScore = 0;\nconst timeline = parseInt(rfp.timeline_days);\nconst maxTimeline = parseInt(criteria.max_timeline);\n\nif (timeline <= maxTimeline) {\n  timelineScore = 15;\n  reasons.push(\"✅ Timeline is acceptable.\");\n} else if (timeline <= maxTimeline * 1.2) {\n  timelineScore = 7;\n  reasons.push(\"🔸 Timeline is slightly long.\");\n} else {\n  reasons.push(\"❌ Timeline is too long.\");\n}\nbreakdown['Timeline'] = timelineScore;\nscore += timelineScore;\n\n// Scope match (0-25 points)\nconst rfpScope = new Set(rfp.scope || []);\nconst requiredScope = new Set(criteria.required_scope || []);\nconst matches = [...requiredScope].filter(x => rfpScope.has(x));\nconst scopeScore = requiredScope.size > 0 ? Math.round((matches.length / requiredScope.size) * 25) : 0;\nbreakdown['Scope Match'] = scopeScore;\nscore += scopeScore;\nreasons.push(`✅ Scope match: ${matches.length} out of ${requiredScope.size} services (${scopeScore}/25 pts).`);\n\n// Geography (0-10 points)\nconst allowedGeos = criteria.allowed_geos || [];\nconst geoScore = allowedGeos.includes(rfp.geo) ? 10 : 0;\nbreakdown['Geography'] = geoScore;\nscore += geoScore;\nif (geoScore > 0) {\n  reasons.push(\"✅ Geography is acceptable.\");\n} else {\n  reasons.push(\"❌ Region not supported.\");\n}\n\n// Experience (0-15 points)\nlet expScore = 0;\nconst rfpExp = parseInt(rfp.required_experience_years || 0);\nconst reqExp = parseInt(criteria.required_experience_years || 0);\n\nif (rfpExp >= reqExp) {\n  expScore = 15;\n  reasons.push(\"✅ Experience requirement met.\");\n} else if (rfpExp >= reqExp - 1) {\n  expScore = 7;\n  reasons.push(\"🔸 Experience slightly below requirement.\");\n} else {\n  reasons.push(\"❌ Not enough experience.\");\n}\nbreakdown['Experience'] = expScore;\nscore += expScore;\n\n// AI Fit placeholder (will be added by next node)\nbreakdown['AI Fit'] = 0;\n\nreturn {\n  json: {\n    score: score,\n    reasons: reasons,\n    breakdown: breakdown,\n    rfp: rfp,\n    criteria: criteria,\n    agency: agencyProfile\n  }\n};"
+      },
+      "id": "code-score",
+      "name": "Score RFP",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 200
+        },
+        "text": "=You are an RFP analyzer. Based on this RFP, provide a strategic fit score (0-15 points) and brief reasoning.\n\nRFP Details:\n- Project: {{ $json.rfp.project_name }}\n- Budget: ${{ $json.rfp.budget }}\n- Scope: {{ $json.rfp.scope }}\n- Industry: {{ $json.rfp.industry }}\n\nProvide ONLY a number 0-15 and one sentence explaining the strategic fit."
+      },
+      "id": "openai-fit",
+      "name": "OpenAI: Strategic Fit",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [680, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "your-openai-credential-id",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add AI fit score to the breakdown\nconst previousData = $('Score RFP').item.json;\nconst aiFitResponse = $json.output || $json.text || '';\n\n// Extract number from AI response\nconst match = aiFitResponse.match(/\\d+/);\nconst aiFitScore = match ? Math.min(parseInt(match[0]), 15) : 5;\n\n// Update breakdown and score\npreviousData.breakdown['AI Fit'] = aiFitScore;\npreviousData.score += aiFitScore;\npreviousData.reasons.push(`🤖 AI Strategic Fit: ${aiFitScore}/15 pts - ${aiFitResponse}`);\n\nreturn {\n  json: previousData\n};"
+      },
+      "id": "code-merge-ai",
+      "name": "Merge AI Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "tableId": "rfps",
+        "options": {
+          "queryName": "insert_rfp"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Webhook: Evaluate RFP').item.json.body.rfp_id || $now.format('x') }}",
+            "full_text": "={{ $json.rfp.full_text || '' }}",
+            "project_name": "={{ $json.rfp.project_name }}",
+            "budget": "={{ $json.rfp.budget }}",
+            "timeline_days": "={{ $json.rfp.timeline_days }}",
+            "geo": "={{ $json.rfp.geo }}",
+            "scope": "={{ $json.rfp.scope }}",
+            "industry": "={{ $json.rfp.industry }}",
+            "required_experience_years": "={{ $json.rfp.required_experience_years }}",
+            "score": "={{ $json.score }}",
+            "reasons": "={{ $json.reasons }}",
+            "breakdown": "={{ $json.breakdown }}"
+          }
+        }
+      },
+      "id": "supabase-save",
+      "name": "Supabase: Save RFP",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1120, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "your-supabase-credential-id",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format final response for Flask\nconst data = $('Merge AI Score').item.json;\n\nreturn {\n  json: {\n    score: data.score,\n    reasons: data.reasons,\n    breakdown: data.breakdown\n  }\n};"
+      },
+      "id": "code-format",
+      "name": "Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}"
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: Evaluate RFP": {
+      "main": [
+        [
+          {
+            "node": "Score RFP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score RFP": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Strategic Fit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Strategic Fit": {
+      "main": [
+        [
+          {
+            "node": "Merge AI Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge AI Score": {
+      "main": [
+        [
+          {
+            "node": "Supabase: Save RFP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supabase: Save RFP": {
+      "main": [
+        [
+          {
+            "node": "Format Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-10-26T12:00:00.000Z",
+  "versionId": "1"
+}

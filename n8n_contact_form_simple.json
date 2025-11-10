@@ -1,0 +1,140 @@
+{
+  "name": "Contact Form - Simple Email Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "contact-form",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "contact-form-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract and validate contact form data\nconst body = $json.body || $json;\n\nconst formType = body.formType || '';\nconst name = body.name || 'Unknown';\nconst email = body.email || 'no-email@provided.com';\nconst subject = body.subject || 'No Subject';\nconst message = body.message || 'No message provided';\nconst timestamp = body.timestamp || new Date().toISOString();\n\n// Validate it's a contact form\nif (formType !== 'contact') {\n  throw new Error('Invalid form type. Expected \"contact\"');\n}\n\n// Validate required fields\nif (!name || !email || !message) {\n  throw new Error('Missing required fields: name, email, or message');\n}\n\nreturn {\n  json: {\n    name: name,\n    email: email,\n    subject: subject,\n    message: message,\n    timestamp: timestamp\n  }\n};"
+      },
+      "id": "validate-data",
+      "name": "Validate Form Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "n.c.carter05@gmail.com",
+        "toEmail": "n.c.carter05@gmail.com",
+        "subject": "=New Contact Form: {{ $json.subject }}",
+        "emailType": "text",
+        "message": "=New contact form submission received!\n\nFrom: {{ $json.name }} ({{ $json.email }})\nSubject: {{ $json.subject }}\n\nMessage:\n{{ $json.message }}\n\nSubmitted at: {{ $json.timestamp }}",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Email Notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [680, 300],
+      "credentials": {
+        "smtp": {
+          "id": "1",
+          "name": "Gmail SMTP"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"success\": true, \"message\": \"Contact form submitted successfully\", \"timestamp\": $json.timestamp } }}"
+      },
+      "id": "success-response",
+      "name": "Success Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 400,
+        "responseBody": "={{ { \"success\": false, \"error\": $json.error || \"Failed to process contact form\", \"timestamp\": new Date().toISOString() } }}"
+      },
+      "id": "error-response",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the error for debugging\nconst error = $json.error || $input.item.error || 'Unknown error';\nconst errorMessage = error.message || error;\n\nconsole.log('Contact form error:', errorMessage);\n\nreturn {\n  json: {\n    error: errorMessage,\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "log-error",
+      "name": "Log Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 500]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate Form Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Form Data": {
+      "main": [
+        [
+          {
+            "node": "Send Email Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email Notification": {
+      "main": [
+        [
+          {
+            "node": "Success Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error": {
+      "main": [
+        [
+          {
+            "node": "Error Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-11-09T00:00:00.000Z",
+  "versionId": "1"
+}

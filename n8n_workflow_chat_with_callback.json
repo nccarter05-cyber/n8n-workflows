@@ -1,0 +1,156 @@
+{
+  "name": "RFP Chat with Flask Callback",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-chat",
+      "name": "Webhook: AI Chat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "rfp-chat-webhook"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=http://127.0.0.1:5002/api/rfp/{{ $json.body.rfp_id }}",
+        "authentication": "none",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "http-get-rfp",
+      "name": "Get RFP Data from Flask",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine webhook data with RFP data from Flask\nconst webhookData = $('Webhook: AI Chat').item.json.body;\nconst rfpResponse = $json;\nconst rfpData = rfpResponse.data || {};\n\n// Extract the question from webhook\nconst question = webhookData.question || '';\n\n// Extract RFP fields\nconst full_text = rfpData.full_text || '';\nconst project_name = rfpData.project_name || 'Unknown Project';\nconst budget = rfpData.budget || 0;\nconst timeline_days = rfpData.timeline_days || 0;\nconst scope = rfpData.scope || [];\nconst industry = rfpData.industry || '';\nconst geo = rfpData.geo || '';\nconst experience_years = rfpData.required_experience_years || 0;\n\n// Format scope as string if it's an array\nconst scopeText = Array.isArray(scope) ? scope.join(', ') : scope;\n\nreturn {\n  json: {\n    question: question,\n    full_text: full_text,\n    project_name: project_name,\n    budget: budget,\n    timeline_days: timeline_days,\n    scope: scopeText,\n    industry: industry,\n    geo: geo,\n    experience_years: experience_years\n  }\n};"
+      },
+      "id": "code-prepare-context",
+      "name": "Prepare Chat Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 500
+        },
+        "text": "=You are an RFP analysis assistant. Answer questions about this RFP based on the provided information.\n\nRFP FULL TEXT:\n{{ $json.full_text }}\n\nPROJECT DETAILS:\n- Project Name: {{ $json.project_name }}\n- Budget: ${{ $json.budget }}\n- Timeline: {{ $json.timeline_days }} days\n- Industry: {{ $json.industry }}\n- Geography: {{ $json.geo }}\n- Scope of Work: {{ $json.scope }}\n- Required Experience: {{ $json.experience_years }} years\n\nUSER QUESTION:\n{{ $json.question }}\n\nProvide a clear, specific answer based on the RFP text and project details above. If the information is in the RFP text, quote relevant sections."
+      },
+      "id": "openai-chat",
+      "name": "OpenAI: Answer Question",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "your-openai-credential-id",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract the answer from OpenAI response\nconst response = $json;\n\n// OpenAI might return different structures\nlet answer = '';\n\nif (typeof response === 'string') {\n  answer = response;\n} else if (response.output) {\n  answer = response.output;\n} else if (response.text) {\n  answer = response.text;\n} else if (response.content) {\n  answer = response.content;\n} else if (response.message && response.message.content) {\n  answer = response.message.content;\n} else {\n  answer = 'No response generated';\n}\n\nreturn {\n  json: {\n    answer: answer\n  }\n};"
+      },
+      "id": "code-format-response",
+      "name": "Format Chat Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"answer\": $json.answer } }}"
+      },
+      "id": "respond-webhook",
+      "name": "Respond: Chat Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: AI Chat": {
+      "main": [
+        [
+          {
+            "node": "Get RFP Data from Flask",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get RFP Data from Flask": {
+      "main": [
+        [
+          {
+            "node": "Prepare Chat Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Chat Context": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Answer Question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Answer Question": {
+      "main": [
+        [
+          {
+            "node": "Format Chat Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Chat Response": {
+      "main": [
+        [
+          {
+            "node": "Respond: Chat Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-10-24T12:00:00.000Z",
+  "versionId": "1"
+}

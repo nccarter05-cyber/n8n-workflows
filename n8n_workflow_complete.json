@@ -1,0 +1,495 @@
+{
+  "name": "RFP Analyzer Pro - Complete Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "parse-rfp",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-parse",
+      "name": "Webhook: Parse Document",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "parse-rfp"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evaluate-rfp",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-evaluate",
+      "name": "Webhook: Evaluate RFP",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        700
+      ],
+      "webhookId": "evaluate-rfp"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-chat",
+      "name": "Webhook: AI Chat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        1100
+      ],
+      "webhookId": "chat"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "generate-tasks",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-tasks",
+      "name": "Webhook: Generate Tasks",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        1500
+      ],
+      "webhookId": "generate-tasks"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract file from webhook\nconst binaryData = items[0].binary;\nlet text = '';\n\nif (binaryData && binaryData.file) {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'file');\n  text = buffer.toString('utf-8');\n} else if ($input.item.json.body) {\n  // Fallback: text might be in body\n  text = $input.item.json.body.text || '';\n}\n\nreturn { json: { text: text } };"
+      },
+      "id": "extract-text",
+      "name": "Extract File Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "messages": {
+          "values": [
+            {
+              "message": "=You are an RFP (Request for Proposal) data extraction expert. Extract the following information from the text and return ONLY a valid JSON object with these exact fields:\n\n{\n  \"project_name\": \"string - name of the project\",\n  \"budget\": integer - budget amount in dollars (number only),\n  \"timeline_days\": integer - timeline in days (number only),\n  \"geo\": \"string - geographic location/region\",\n  \"scope\": [\"array\", \"of\", \"services\", \"or\", \"requirements\"],\n  \"industry\": \"string - industry or sector\",\n  \"required_experience_years\": integer - years of experience required (number only)\n}\n\nIf a field is not found, use these defaults:\n- budget: 100000\n- timeline_days: 90\n- geo: \"Not specified\"\n- scope: [\"General services\"]\n- industry: \"Not specified\"\n- required_experience_years: 3\n\nText to analyze:\n{{ $json.text }}\n\nReturn ONLY the JSON object, no markdown code blocks, no explanations."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0,
+          "maxTokens": 800
+        }
+      },
+      "id": "openai-parse",
+      "name": "OpenAI: Parse RFP Data",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [
+        680,
+        300
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Clean up OpenAI response and parse JSON\nlet response = $input.item.json.response || $input.item.json.message || '';\n\n// Remove markdown code blocks if present\nresponse = response.replace(/```json\\s*/g, '');\nresponse = response.replace(/```\\s*/g, '');\nresponse = response.trim();\n\ntry {\n  const data = JSON.parse(response);\n  return { json: data };\n} catch (e) {\n  // Fallback if parsing fails\n  return {\n    json: {\n      project_name: \"Extracted Document\",\n      budget: 100000,\n      timeline_days: 90,\n      geo: \"Not specified\",\n      scope: [\"General services\"],\n      industry: \"Not specified\",\n      required_experience_years: 3,\n      error: \"Failed to parse: \" + e.message\n    }\n  };\n}"
+      },
+      "id": "parse-json",
+      "name": "Parse JSON Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}"
+      },
+      "id": "response-parse",
+      "name": "Respond: Parsed Data",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// RFP Evaluation Scoring Logic\nconst rfp = $input.item.json.body.rfp;\nconst criteria = $input.item.json.body.criteria;\nconst agencyProfile = $input.item.json.body.agency_profile || {};\n\nlet score = 0;\nconst reasons = [];\nconst breakdown = {};\n\n// Budget scoring (0-20 points)\nlet budgetScore = 0;\nconst budget = parseInt(rfp.budget);\nconst minBudget = parseInt(criteria.min_budget);\nconst maxBudget = parseInt(criteria.max_budget);\n\nif (budget >= minBudget && budget <= maxBudget) {\n  budgetScore = 20;\n  reasons.push(\"✅ Budget is within target range.\");\n} else if (Math.abs(budget - maxBudget) / maxBudget <= 0.1) {\n  budgetScore = 10;\n  reasons.push(\"🔸 Budget is slightly above range.\");\n} else {\n  reasons.push(\"❌ Budget is outside acceptable range.\");\n}\nbreakdown['Budget'] = budgetScore;\nscore += budgetScore;\n\n// Timeline scoring (0-15 points)\nlet timelineScore = 0;\nconst timeline = parseInt(rfp.timeline_days);\nconst maxTimeline = parseInt(criteria.max_timeline);\n\nif (timeline <= maxTimeline) {\n  timelineScore = 15;\n  reasons.push(\"✅ Timeline is acceptable.\");\n} else if (timeline <= maxTimeline * 1.2) {\n  timelineScore = 7;\n  reasons.push(\"🔸 Timeline is slightly long.\");\n} else {\n  reasons.push(\"❌ Timeline is too long.\");\n}\nbreakdown['Timeline'] = timelineScore;\nscore += timelineScore;\n\n// Scope match (0-25 points)\nconst rfpScope = new Set(rfp.scope || []);\nconst requiredScope = new Set(criteria.required_scope || []);\nconst matches = [...requiredScope].filter(x => rfpScope.has(x));\nconst scopeScore = requiredScope.size > 0 ? Math.round((matches.length / requiredScope.size) * 25) : 0;\nbreakdown['Scope Match'] = scopeScore;\nscore += scopeScore;\nreasons.push(`✅ Scope match: ${matches.length} out of ${requiredScope.size} services (${scopeScore}/25 pts).`);\n\n// Geography (0-10 points)\nconst allowedGeos = criteria.allowed_geos || [];\nconst geoScore = allowedGeos.includes(rfp.geo) ? 10 : 0;\nbreakdown['Geography'] = geoScore;\nscore += geoScore;\nif (geoScore > 0) {\n  reasons.push(\"✅ Geography is acceptable.\");\n} else {\n  reasons.push(\"❌ Region not supported.\");\n}\n\n// Experience (0-15 points)\nlet expScore = 0;\nconst rfpExp = parseInt(rfp.required_experience_years || 0);\nconst reqExp = parseInt(criteria.required_experience_years || 0);\n\nif (rfpExp >= reqExp) {\n  expScore = 15;\n  reasons.push(\"✅ Experience requirement met.\");\n} else if (rfpExp >= reqExp - 1) {\n  expScore = 7;\n  reasons.push(\"🔸 Experience slightly below requirement.\");\n} else {\n  reasons.push(\"❌ Not enough experience.\");\n}\nbreakdown['Experience'] = expScore;\nscore += expScore;\n\n// AI Fit placeholder (will be added by next node)\nbreakdown['AI Fit'] = 0;\n\nreturn {\n  json: {\n    score: score,\n    reasons: reasons,\n    breakdown: breakdown,\n    rfp: rfp,\n    criteria: criteria,\n    agency: agencyProfile\n  }\n};"
+      },
+      "id": "calculate-score",
+      "name": "Calculate RFP Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "messages": {
+          "values": [
+            {
+              "message": "=You are an expert RFP analyst. Analyze if this RFP is a good fit for the agency.\n\nRFP Details:\n- Project: {{ $json.rfp.project_name }}\n- Budget: ${{ $json.rfp.budget }}\n- Timeline: {{ $json.rfp.timeline_days }} days\n- Location: {{ $json.rfp.geo }}\n- Scope: {{ $json.rfp.scope.join(', ') }}\n- Industry: {{ $json.rfp.industry }}\n\nAgency Capabilities:\n- Services: {{ $json.agency.capabilities ? $json.agency.capabilities.join(', ') : 'Not specified' }}\n- Regions: {{ $json.agency.regions_served ? $json.agency.regions_served.join(', ') : 'Not specified' }}\n- Experience: {{ $json.agency.years_in_business || 'Not specified' }} years\n\nCurrent Score: {{ $json.score }}/100\n\nProvide a 2-3 sentence analysis of why this RFP is or isn't a good fit. Be specific about alignment with capabilities."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 150
+        }
+      },
+      "id": "openai-analyze",
+      "name": "OpenAI: AI Fit Analysis",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [
+        680,
+        700
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add AI analysis to reasons\n// The OpenAI node only returns its response, we need to manually get the score data\n// In n8n, we need to access it from the workflow execution using $('Calculate RFP Score')\n\nlet response = $input.item.json.response || $input.item.json.message || '';\n\n// Handle if response is an object (convert to string for analysis, but keep original for display)\nlet analysis = '';\nif (typeof response === 'object') {\n  // OpenAI returns an object with role, content, etc.\n  // Extract just the content for sentiment analysis\n  if (response.content) {\n    analysis = response.content;\n  } else {\n    analysis = JSON.stringify(response);\n  }\n} else {\n  analysis = response;\n}\n\n// Get the Calculate RFP Score node output using n8n's $() function\nconst scoreNodeData = $('Calculate RFP Score').first().json;\n\nif (!scoreNodeData || scoreNodeData.score === undefined) {\n  // Return array with single item for consistency\n  return [{\n    json: {\n      score: 0,\n      reasons: [\"Error: Could not find score data from Calculate RFP Score node\"],\n      breakdown: {},\n      error: \"Could not find score data\",\n      debug: scoreNodeData\n    }\n  }];\n}\n\n// Clone the data\nlet score = scoreNodeData.score;\nconst reasons = [...scoreNodeData.reasons];\nconst breakdown = {...scoreNodeData.breakdown};\n\n// Add AI Fit score (15 points based on sentiment)\nlet aiFitScore = 15;\nconst analysisLower = analysis.toLowerCase();\nif (analysisLower.includes('not a good fit') || analysisLower.includes('poor fit')) {\n  aiFitScore = 0;\n} else if (analysisLower.includes('moderate fit') || analysisLower.includes('acceptable')) {\n  aiFitScore = 7;\n}\n\nbreakdown['AI Fit'] = aiFitScore;\nscore += aiFitScore;\nreasons.push(`🤖 AI Analysis: ${analysis}`);\n\n// Return array with single item - n8n will extract it properly\nreturn [{\n  json: {\n    score: score,\n    reasons: reasons,\n    breakdown: breakdown\n  }\n}];"
+      },
+      "id": "combine-analysis",
+      "name": "Combine with AI Analysis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseData": "firstEntryJson"
+        }
+      },
+      "id": "response-evaluate",
+      "name": "Respond: Evaluation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "messages": {
+          "values": [
+            {
+              "message": "=You are a helpful assistant analyzing an RFP (Request for Proposal). Answer questions based on the RFP information provided.\n\nRFP Information:\n- Project Name: {{ $json.body.rfp_data.project_name }}\n- Budget: ${{ $json.body.rfp_data.budget }}\n- Timeline: {{ $json.body.rfp_data.timeline_days }} days\n- Location: {{ $json.body.rfp_data.geo }}\n- Scope: {{ $json.body.rfp_data.scope ? $json.body.rfp_data.scope.join(', ') : 'Not specified' }}\n- Industry: {{ $json.body.rfp_data.industry }}\n- Required Experience: {{ $json.body.rfp_data.required_experience_years }} years\n\nQuestion: {{ $json.body.question }}\n\nProvide a helpful, concise answer based on the RFP data above."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 300
+        }
+      },
+      "id": "openai-chat",
+      "name": "OpenAI: Answer Question",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [
+        460,
+        1100
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const answer = $input.item.json.response || $input.item.json.message || 'No response available';\n\nreturn {\n  json: {\n    answer: answer\n  }\n};"
+      },
+      "id": "format-chat",
+      "name": "Format Chat Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        1100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}"
+      },
+      "id": "response-chat",
+      "name": "Respond: Chat Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        900,
+        1100
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "messages": {
+          "values": [
+            {
+              "message": "=Generate a list of actionable tasks for responding to this RFP.\n\nRFP Details:\n- Project: {{ $json.body.rfp_data.project_name }}\n- Budget: ${{ $json.body.rfp_data.budget }}\n- Timeline: {{ $json.body.rfp_data.timeline_days }} days\n- Scope: {{ $json.body.rfp_data.scope ? $json.body.rfp_data.scope.join(', ') : 'General services' }}\n- Match Score: {{ $json.body.score }}/100\n\nGenerate 5-7 specific tasks with:\n- title (string): Brief task name\n- description (string): Detailed task description\n- priority (string): \"high\", \"medium\", or \"low\"\n- due_date (string): ISO format date (spread over next 7-10 days)\n- status (string): Always \"pending\"\n\nReturn ONLY a JSON object in this exact format:\n{\n  \"tasks\": [\n    {\n      \"title\": \"Review RFP Requirements\",\n      \"description\": \"Thoroughly review all RFP requirements and specifications\",\n      \"priority\": \"high\",\n      \"due_date\": \"2025-10-23T00:00:00\",\n      \"status\": \"pending\"\n    }\n  ]\n}\n\nNo markdown code blocks. Only valid JSON."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.8,
+          "maxTokens": 600
+        }
+      },
+      "id": "openai-tasks",
+      "name": "OpenAI: Generate Tasks",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [
+        460,
+        1500
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse tasks from OpenAI response\nlet response = $input.item.json.response || $input.item.json.message || '';\n\n// Remove markdown code blocks\nresponse = response.replace(/```json\\s*/g, '');\nresponse = response.replace(/```\\s*/g, '');\nresponse = response.trim();\n\ntry {\n  const data = JSON.parse(response);\n  return { json: data };\n} catch (e) {\n  // Fallback tasks if parsing fails\n  return {\n    json: {\n      tasks: [\n        {\n          title: \"Review RFP Requirements\",\n          description: \"Thoroughly review all RFP requirements and specifications\",\n          priority: \"high\",\n          due_date: new Date(Date.now() + 2*24*60*60*1000).toISOString(),\n          status: \"pending\"\n        },\n        {\n          title: \"Prepare Proposal Outline\",\n          description: \"Create initial proposal structure and outline\",\n          priority: \"high\",\n          due_date: new Date(Date.now() + 3*24*60*60*1000).toISOString(),\n          status: \"pending\"\n        },\n        {\n          title: \"Draft Technical Approach\",\n          description: \"Write technical approach section\",\n          priority: \"medium\",\n          due_date: new Date(Date.now() + 5*24*60*60*1000).toISOString(),\n          status: \"pending\"\n        },\n        {\n          title: \"Prepare Budget Breakdown\",\n          description: \"Create detailed budget and pricing\",\n          priority: \"medium\",\n          due_date: new Date(Date.now() + 6*24*60*60*1000).toISOString(),\n          status: \"pending\"\n        },\n        {\n          title: \"Final Review and Submission\",\n          description: \"Review complete proposal and submit\",\n          priority: \"high\",\n          due_date: new Date(Date.now() + 7*24*60*60*1000).toISOString(),\n          status: \"pending\"\n        }\n      ]\n    }\n  };\n}"
+      },
+      "id": "parse-tasks",
+      "name": "Parse Tasks JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        1500
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}"
+      },
+      "id": "response-tasks",
+      "name": "Respond: Tasks",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        900,
+        1500
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook: Parse Document": {
+      "main": [
+        [
+          {
+            "node": "Extract File Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract File Text": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Parse RFP Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Parse RFP Data": {
+      "main": [
+        [
+          {
+            "node": "Parse JSON Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse JSON Response": {
+      "main": [
+        [
+          {
+            "node": "Respond: Parsed Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: Evaluate RFP": {
+      "main": [
+        [
+          {
+            "node": "Calculate RFP Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate RFP Score": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: AI Fit Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: AI Fit Analysis": {
+      "main": [
+        [
+          {
+            "node": "Combine with AI Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine with AI Analysis": {
+      "main": [
+        [
+          {
+            "node": "Respond: Evaluation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: AI Chat": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Answer Question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Answer Question": {
+      "main": [
+        [
+          {
+            "node": "Format Chat Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Chat Response": {
+      "main": [
+        [
+          {
+            "node": "Respond: Chat Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: Generate Tasks": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Generate Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Generate Tasks": {
+      "main": [
+        [
+          {
+            "node": "Parse Tasks JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Tasks JSON": {
+      "main": [
+        [
+          {
+            "node": "Respond: Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-10-21T00:00:00.000Z",
+  "versionId": "1"
+}

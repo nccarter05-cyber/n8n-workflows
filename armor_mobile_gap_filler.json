@@ -1,0 +1,998 @@
+{
+  "name": "Armor Mobile Gap Filler",
+  "nodes": [
+    {
+      "parameters": {
+        "mode": "calendar",
+        "calendarId": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list"
+        },
+        "event": "*.updated",
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        }
+      },
+      "id": "google-calendar-trigger",
+      "name": "Google Calendar - Watch for Changes",
+      "type": "n8n-nodes-base.googleCalendarTrigger",
+      "typeVersion": 1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "canceled-check",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "cancelled",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "check-if-canceled",
+      "name": "Check if Canceled/Rescheduled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract gap details and validate\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const event = item.json;\n  \n  // Get original start time\n  const startTime = new Date(event.start?.dateTime || event.start?.date);\n  const endTime = new Date(event.end?.dateTime || event.end?.date);\n  const now = new Date();\n  \n  // Check if gap is in the future\n  if (startTime < now) {\n    continue; // Skip past appointments\n  }\n  \n  // Calculate gap duration in minutes\n  const durationMinutes = (endTime - startTime) / (1000 * 60);\n  \n  // Check if gap is long enough (at least 60 minutes)\n  if (durationMinutes < 60) {\n    continue;\n  }\n  \n  // Extract service type from event summary or description\n  const summary = event.summary || '';\n  const description = event.description || '';\n  const combinedText = (summary + ' ' + description).toLowerCase();\n  \n  let serviceType = 'general';\n  if (combinedText.includes('epoxy')) serviceType = 'epoxy';\n  else if (combinedText.includes('painting') || combinedText.includes('paint')) serviceType = 'painting';\n  else if (combinedText.includes('flooring')) serviceType = 'flooring';\n  else if (combinedText.includes('coating')) serviceType = 'coating';\n  \n  // Format slot window nicely\n  const slotWindow = `${startTime.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })} at ${startTime.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })}`;\n  \n  results.push({\n    json: {\n      gapId: event.id,\n      startTime: startTime.toISOString(),\n      endTime: endTime.toISOString(),\n      durationMinutes: durationMinutes,\n      serviceType: serviceType,\n      slotWindow: slotWindow,\n      originalSummary: summary,\n      timestamp: now.toISOString(),\n      wave: 1 // First outreach wave\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "validate-gap",
+      "name": "Validate Gap & Extract Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find qualified leads for the gap\nSELECT \n  l.id,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone,\n  l.service_interest,\n  l.city,\n  l.state,\n  l.zip_code,\n  l.status,\n  l.last_contact_date,\n  l.created_at\nFROM leads l\nWHERE \n  -- Match service type\n  (l.service_interest = '{{ $json.serviceType }}' OR '{{ $json.serviceType }}' = 'general')\n  \n  -- Only warm leads and past customers\n  AND l.status IN ('warm', 'customer', 'quoted', 'follow_up')\n  \n  -- Not contacted in last 14 days (to avoid spam)\n  AND (l.last_contact_date IS NULL OR l.last_contact_date < NOW() - INTERVAL '14 days')\n  \n  -- Has valid contact info\n  AND (l.phone IS NOT NULL OR l.email IS NOT NULL)\n  \n  -- Not on do-not-contact list\n  AND (l.do_not_contact IS NULL OR l.do_not_contact = false)\n  \nORDER BY \n  -- Prioritize past customers, then by recency\n  CASE WHEN l.status = 'customer' THEN 1 ELSE 2 END,\n  l.last_contact_date DESC NULLS LAST,\n  l.created_at DESC\n  \nLIMIT 10;",
+        "options": {}
+      },
+      "id": "find-qualified-leads",
+      "name": "Find Qualified Leads (Supabase)",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [850, 200],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-leads",
+              "leftValue": "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-leads-found",
+      "name": "Check if Leads Found",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1050, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check quiet hours (8pm - 8am local time)\nconst item = $input.first();\nconst now = new Date();\nconst hour = now.getHours();\n\n// Quiet hours: 8pm (20:00) to 8am (08:00)\nconst isQuietHours = hour >= 20 || hour < 8;\n\nif (isQuietHours) {\n  // Calculate next available send time (8am)\n  const nextSendTime = new Date(now);\n  if (hour >= 20) {\n    // After 8pm, send tomorrow at 8am\n    nextSendTime.setDate(nextSendTime.getDate() + 1);\n  }\n  nextSendTime.setHours(8, 0, 0, 0);\n  \n  return [{\n    json: {\n      ...item.json,\n      isQuietHours: true,\n      nextSendTime: nextSendTime.toISOString(),\n      currentHour: hour\n    }\n  }];\n}\n\nreturn [{\n  json: {\n    ...item.json,\n    isQuietHours: false,\n    currentHour: hour\n  }\n}];"
+      },
+      "id": "check-quiet-hours",
+      "name": "Check Quiet Hours (8pm-8am)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 100]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "not-quiet",
+              "leftValue": "={{ $json.isQuietHours }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "quiet-hours-check",
+      "name": "Is Not Quiet Hours?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1450, 100]
+    },
+    {
+      "parameters": {
+        "unit": "hours",
+        "amount": "={{ Math.ceil(($json.nextSendTime - Date.now()) / (1000 * 60 * 60)) }}",
+        "resume": true
+      },
+      "id": "wait-until-8am",
+      "name": "Wait Until 8am",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1450, 300],
+      "webhookId": "armor-gap-filler-wait"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "lead-data",
+              "name": "leadData",
+              "value": "={{ $('Find Qualified Leads (Supabase)').item.json }}",
+              "type": "object"
+            },
+            {
+              "id": "gap-data",
+              "name": "gapData",
+              "value": "={{ $('Validate Gap & Extract Details').item.json }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "merge-lead-gap-data",
+      "name": "Merge Lead & Gap Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [1650, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate personalized message\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const lead = item.json.leadData;\n  const gap = item.json.gapData;\n  \n  const firstName = lead.first_name || 'there';\n  const slotWindow = gap.slotWindow;\n  \n  // Service hint based on type\n  let serviceHint = '';\n  if (gap.serviceType === 'epoxy') serviceHint = 'epoxy flooring';\n  else if (gap.serviceType === 'painting') serviceHint = 'painting';\n  else if (gap.serviceType === 'flooring') serviceHint = 'flooring';\n  else if (gap.serviceType === 'coating') serviceHint = 'coating';\n  else serviceHint = lead.service_interest || 'your project';\n  \n  // Generate booking link (customize this URL)\n  const bookingLink = `https://armormobile.com/book?gap=${gap.gapId}&lead=${lead.id}`;\n  \n  // SMS message (160 chars preferred)\n  const smsMessage = `Hey ${firstName} — this is Armor Mobile. A spot just opened ${slotWindow} for ${serviceHint}. Want it? Reply YES or book: ${bookingLink}`;\n  \n  // Email message\n  const emailSubject = `Open Spot for ${serviceHint} - ${slotWindow}`;\n  const emailBody = `Hi ${firstName},\\n\\nGreat news! A spot just opened up on our schedule ${slotWindow} for ${serviceHint}.\\n\\nWe thought of you and wanted to offer it first. If you're interested, simply reply YES to this email or book directly here:\\n\\n${bookingLink}\\n\\nThis spot won't last long, so let us know soon!\\n\\nBest,\\nArmor Mobile Team`;\n  \n  results.push({\n    json: {\n      ...item.json,\n      leadId: lead.id,\n      firstName: firstName,\n      phone: lead.phone,\n      email: lead.email,\n      smsMessage: smsMessage,\n      emailSubject: emailSubject,\n      emailBody: emailBody,\n      bookingLink: bookingLink,\n      outreachMethod: lead.phone ? 'sms' : 'email',\n      wave: gap.wave || 1\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "generate-personalized-message",
+      "name": "Generate Personalized Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1850, 100]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sms",
+        "operation": "send",
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $json.phone }}",
+        "message": "={{ $json.smsMessage }}",
+        "options": {}
+      },
+      "id": "send-sms",
+      "name": "Send SMS (Twilio)",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [2050, 0],
+      "credentials": {
+        "twilioApi": {
+          "id": "2",
+          "name": "Twilio - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oauth2",
+        "fromEmail": "={{ $env.SENDER_EMAIL }}",
+        "toEmail": "={{ $json.email }}",
+        "subject": "={{ $json.emailSubject }}",
+        "message": "={{ $json.emailBody }}",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Email (Gmail)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 1,
+      "position": [2050, 200],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "3",
+          "name": "Gmail - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-phone",
+              "leftValue": "={{ $json.outreachMethod }}",
+              "rightValue": "sms",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-by-method",
+      "name": "Route by Contact Method",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2050, 100]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "outreach_log",
+        "data": {
+          "lead_id": "={{ $json.leadId }}",
+          "gap_id": "={{ $json.gapData.gapId }}",
+          "method": "={{ $json.outreachMethod }}",
+          "message": "={{ $json.outreachMethod === 'sms' ? $json.smsMessage : $json.emailBody }}",
+          "sent_at": "={{ $json.timestamp }}",
+          "wave": "={{ $json.wave }}",
+          "status": "sent"
+        },
+        "options": {}
+      },
+      "id": "log-outreach",
+      "name": "Log Outreach to Database",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [2250, 100],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "table": "leads",
+        "updateKey": "id",
+        "columnToMatchOn": "id",
+        "valueToMatchOn": "={{ $json.leadId }}",
+        "data": {
+          "last_contact_date": "={{ $now.toISOString() }}",
+          "last_contact_method": "={{ $json.outreachMethod }}",
+          "last_contact_message": "gap_filler_wave_{{ $json.wave }}"
+        },
+        "options": {}
+      },
+      "id": "update-lead-contact",
+      "name": "Update Lead Contact Date",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [2450, 100],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "armor-gap-reply",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-reply-listener",
+      "name": "Webhook - Reply Listener",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 600],
+      "webhookId": "armor-gap-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse incoming reply (SMS or Email)\nconst body = $input.first().json.body;\nconst from = body.From || body.from;\nconst message = (body.Body || body.message || '').trim().toUpperCase();\n\n// Check if reply is YES\nconst isYes = message.includes('YES') || message.includes('Y') || message === '1' || message.includes('BOOK');\n\nreturn [{\n  json: {\n    from: from,\n    message: message,\n    isYes: isYes,\n    timestamp: new Date().toISOString(),\n    originalBody: body\n  }\n}];"
+      },
+      "id": "parse-reply",
+      "name": "Parse Reply (YES Detection)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [450, 600]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-yes",
+              "leftValue": "={{ $json.isYes }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-yes-reply",
+      "name": "Is Reply YES?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [650, 600]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find the lead and gap from recent outreach\nSELECT \n  o.lead_id,\n  o.gap_id,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone\nFROM outreach_log o\nJOIN leads l ON l.id = o.lead_id\nWHERE \n  (l.phone = '{{ $json.from }}' OR l.email = '{{ $json.from }}')\n  AND o.sent_at > NOW() - INTERVAL '2 hours'\n  AND o.status = 'sent'\nORDER BY o.sent_at DESC\nLIMIT 1;",
+        "options": {}
+      },
+      "id": "find-matching-outreach",
+      "name": "Find Matching Outreach",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [850, 500],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "calendarId": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list"
+        },
+        "eventId": "={{ $json.gap_id }}",
+        "options": {}
+      },
+      "id": "get-calendar-event",
+      "name": "Get Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1,
+      "position": [1050, 500],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "4",
+          "name": "Google Calendar - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "calendarId": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list"
+        },
+        "eventId": "={{ $json.id }}",
+        "summary": "={{ $('Find Matching Outreach').item.json.first_name }} {{ $('Find Matching Outreach').item.json.last_name }} - BOOKED via Gap Filler",
+        "description": "Automatically booked via Armor Mobile Gap Filler\\nLead ID: {{ $('Find Matching Outreach').item.json.lead_id }}\\nBooked: {{ $now.toISOString() }}",
+        "options": {
+          "sendUpdates": "all"
+        }
+      },
+      "id": "book-calendar-slot",
+      "name": "Book Calendar Slot",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1,
+      "position": [1250, 500],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "4",
+          "name": "Google Calendar - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "bookings",
+        "data": {
+          "lead_id": "={{ $('Find Matching Outreach').item.json.lead_id }}",
+          "calendar_event_id": "={{ $json.id }}",
+          "booked_at": "={{ $now.toISOString() }}",
+          "booking_method": "gap_filler_auto",
+          "start_time": "={{ $json.start.dateTime }}",
+          "end_time": "={{ $json.end.dateTime }}",
+          "status": "confirmed"
+        },
+        "options": {}
+      },
+      "id": "log-booking",
+      "name": "Log Booking to Database",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1450, 500],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "table": "outreach_log",
+        "updateKey": "id",
+        "columnToMatchOn": "lead_id",
+        "valueToMatchOn": "={{ $('Find Matching Outreach').item.json.lead_id }}",
+        "data": {
+          "status": "booked",
+          "reply_received_at": "={{ $now.toISOString() }}"
+        },
+        "options": {}
+      },
+      "id": "update-outreach-status",
+      "name": "Update Outreach Status",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1650, 500],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sms",
+        "operation": "send",
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $('Find Matching Outreach').item.json.phone }}",
+        "message": "🎉 You're all set, {{ $('Find Matching Outreach').item.json.first_name }}! Your appointment is confirmed for {{ $('Book Calendar Slot').item.json.start.dateTime }}. We'll send a reminder 24 hours before. See you then! - Armor Mobile",
+        "options": {}
+      },
+      "id": "send-confirmation-sms",
+      "name": "Send Confirmation SMS",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1850, 500],
+      "credentials": {
+        "twilioApi": {
+          "id": "2",
+          "name": "Twilio - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "unit": "minutes",
+        "amount": 45,
+        "resume": true
+      },
+      "id": "wait-45-minutes",
+      "name": "Wait 45 Minutes for Replies",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [2650, 100],
+      "webhookId": "armor-gap-45min-wait"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check if gap was filled\nSELECT COUNT(*) as booked_count\nFROM outreach_log\nWHERE gap_id = '{{ $('Validate Gap & Extract Details').item.json.gapId }}'\n  AND status = 'booked';",
+        "options": {}
+      },
+      "id": "check-if-filled",
+      "name": "Check if Gap Filled",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [2850, 100],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "not-filled",
+              "leftValue": "={{ $json.booked_count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "gap-still-open",
+      "name": "Gap Still Open?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3050, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find next batch of leads (exclude wave 1 recipients)\nSELECT \n  l.id,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone,\n  l.service_interest\nFROM leads l\nWHERE \n  (l.service_interest = '{{ $('Validate Gap & Extract Details').item.json.serviceType }}' OR '{{ $('Validate Gap & Extract Details').item.json.serviceType }}' = 'general')\n  AND l.status IN ('warm', 'customer', 'quoted', 'follow_up')\n  AND (l.phone IS NOT NULL OR l.email IS NOT NULL)\n  AND l.id NOT IN (\n    SELECT lead_id FROM outreach_log \n    WHERE gap_id = '{{ $('Validate Gap & Extract Details').item.json.gapId }}'\n  )\nORDER BY \n  CASE WHEN l.status = 'customer' THEN 1 ELSE 2 END,\n  l.last_contact_date DESC NULLS LAST\nLIMIT 10;",
+        "options": {}
+      },
+      "id": "find-wave-2-leads",
+      "name": "Find Wave 2 Leads",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [3250, 0],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "wave-2-flag",
+              "name": "wave",
+              "value": "2",
+              "type": "number"
+            },
+            {
+              "id": "gap-data-pass",
+              "name": "gapData",
+              "value": "={{ $('Validate Gap & Extract Details').item.json }}",
+              "type": "object"
+            },
+            {
+              "id": "lead-data-pass",
+              "name": "leadData",
+              "value": "={{ $json }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "prepare-wave-2",
+      "name": "Prepare Wave 2 Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [3450, 0]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "gap_filler_analytics",
+        "data": {
+          "gap_id": "={{ $json.gapData.gapId }}",
+          "start_time": "={{ $json.gapData.startTime }}",
+          "service_type": "={{ $json.gapData.serviceType }}",
+          "leads_contacted_wave_1": "={{ $('Find Qualified Leads (Supabase)').all().length }}",
+          "leads_contacted_wave_2": "={{ $json.wave === 2 ? $('Find Wave 2 Leads').all().length : 0 }}",
+          "total_leads_contacted": "={{ $('Find Qualified Leads (Supabase)').all().length + ($json.wave === 2 ? $('Find Wave 2 Leads').all().length : 0) }}",
+          "booked": "={{ $json.booked_count > 0 }}",
+          "created_at": "={{ $now.toISOString() }}"
+        },
+        "options": {}
+      },
+      "id": "log-analytics",
+      "name": "Log Analytics",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [2250, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Google Calendar - Watch for Changes": {
+      "main": [
+        [
+          {
+            "node": "Check if Canceled/Rescheduled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check if Canceled/Rescheduled": {
+      "main": [
+        [
+          {
+            "node": "Validate Gap & Extract Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Gap & Extract Details": {
+      "main": [
+        [
+          {
+            "node": "Find Qualified Leads (Supabase)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Qualified Leads (Supabase)": {
+      "main": [
+        [
+          {
+            "node": "Check if Leads Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check if Leads Found": {
+      "main": [
+        [
+          {
+            "node": "Check Quiet Hours (8pm-8am)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Quiet Hours (8pm-8am)": {
+      "main": [
+        [
+          {
+            "node": "Is Not Quiet Hours?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Not Quiet Hours?": {
+      "main": [
+        [
+          {
+            "node": "Merge Lead & Gap Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Until 8am",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until 8am": {
+      "main": [
+        [
+          {
+            "node": "Merge Lead & Gap Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Lead & Gap Data": {
+      "main": [
+        [
+          {
+            "node": "Generate Personalized Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Personalized Message": {
+      "main": [
+        [
+          {
+            "node": "Route by Contact Method",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Contact Method": {
+      "main": [
+        [
+          {
+            "node": "Send SMS (Twilio)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Email (Gmail)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send SMS (Twilio)": {
+      "main": [
+        [
+          {
+            "node": "Log Outreach to Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email (Gmail)": {
+      "main": [
+        [
+          {
+            "node": "Log Outreach to Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Outreach to Database": {
+      "main": [
+        [
+          {
+            "node": "Update Lead Contact Date",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Lead Contact Date": {
+      "main": [
+        [
+          {
+            "node": "Wait 45 Minutes for Replies",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Analytics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Reply Listener": {
+      "main": [
+        [
+          {
+            "node": "Parse Reply (YES Detection)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Reply (YES Detection)": {
+      "main": [
+        [
+          {
+            "node": "Check if Reply YES?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Reply YES?": {
+      "main": [
+        [
+          {
+            "node": "Find Matching Outreach",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Matching Outreach": {
+      "main": [
+        [
+          {
+            "node": "Get Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Book Calendar Slot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book Calendar Slot": {
+      "main": [
+        [
+          {
+            "node": "Log Booking to Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Booking to Database": {
+      "main": [
+        [
+          {
+            "node": "Update Outreach Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Outreach Status": {
+      "main": [
+        [
+          {
+            "node": "Send Confirmation SMS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 45 Minutes for Replies": {
+      "main": [
+        [
+          {
+            "node": "Check if Gap Filled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check if Gap Filled": {
+      "main": [
+        [
+          {
+            "node": "Gap Still Open?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gap Still Open?": {
+      "main": [
+        [
+          {
+            "node": "Find Wave 2 Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Wave 2 Leads": {
+      "main": [
+        [
+          {
+            "node": "Prepare Wave 2 Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Wave 2 Data": {
+      "main": [
+        [
+          {
+            "node": "Generate Personalized Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-11-09T00:00:00.000Z",
+  "versionId": "1"
+}

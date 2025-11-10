@@ -1,0 +1,816 @@
+{
+  "name": "Armor Mobile Invoicing Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "job-completed",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-job-completed",
+      "name": "Webhook - Job Completed",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "webhookId": "armor-job-completed"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get complete job details for invoicing\nSELECT \n  j.id as job_id,\n  j.job_number,\n  j.service_type,\n  j.description,\n  j.start_date,\n  j.completion_date,\n  j.total_amount,\n  j.tax_rate,\n  j.tax_amount,\n  j.subtotal,\n  j.notes,\n  l.id as customer_id,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone,\n  l.company_name,\n  l.address_line1,\n  l.address_line2,\n  l.city,\n  l.state,\n  l.zip_code,\n  -- Get line items\n  COALESCE(\n    (SELECT json_agg(json_build_object(\n      'description', li.description,\n      'quantity', li.quantity,\n      'unit_price', li.unit_price,\n      'amount', li.amount\n    ))\n    FROM job_line_items li\n    WHERE li.job_id = j.id\n    ), '[]'::json\n  ) as line_items\nFROM jobs j\nJOIN leads l ON l.id = j.customer_id\nWHERE j.id = '{{ $json.job_id }}'\n  AND j.status = 'completed'\n  AND j.invoiced = false;",
+        "options": {}
+      },
+      "id": "get-job-details",
+      "name": "Get Job Details (Supabase)",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [450, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate invoice number and calculate totals\nconst item = $input.first().json;\nconst now = new Date();\n\n// Generate invoice number (INV-YYYYMMDD-XXXX)\nconst dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');\nconst randomNum = Math.floor(1000 + Math.random() * 9000);\nconst invoiceNumber = `INV-${dateStr}-${randomNum}`;\n\n// Calculate due date (30 days from now)\nconst dueDate = new Date(now);\ndueDate.setDate(dueDate.getDate() + 30);\n\n// Parse line items\nconst lineItems = typeof item.line_items === 'string' \n  ? JSON.parse(item.line_items) \n  : item.line_items;\n\n// Calculate totals\nconst subtotal = lineItems.reduce((sum, li) => sum + parseFloat(li.amount || 0), 0);\nconst taxRate = parseFloat(item.tax_rate || 0.0875); // Default 8.75%\nconst taxAmount = subtotal * taxRate;\nconst totalAmount = subtotal + taxAmount;\n\n// Format customer address\nconst addressLines = [\n  item.address_line1,\n  item.address_line2,\n  `${item.city}, ${item.state} ${item.zip_code}`\n].filter(Boolean);\n\nconst fullAddress = addressLines.join('\\n');\n\n// Format customer name\nconst customerName = item.company_name || `${item.first_name} ${item.last_name}`;\n\nreturn [{\n  json: {\n    ...item,\n    invoice_number: invoiceNumber,\n    invoice_date: now.toISOString(),\n    due_date: dueDate.toISOString(),\n    subtotal: subtotal.toFixed(2),\n    tax_rate: (taxRate * 100).toFixed(2) + '%',\n    tax_amount: taxAmount.toFixed(2),\n    total_amount: totalAmount.toFixed(2),\n    amount_due: totalAmount.toFixed(2),\n    amount_paid: '0.00',\n    line_items: lineItems,\n    customer_name: customerName,\n    customer_address: fullAddress,\n    payment_status: 'pending',\n    reminder_count: 0\n  }\n}];"
+      },
+      "id": "generate-invoice-data",
+      "name": "Generate Invoice Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate professional HTML invoice\nconst invoice = $input.first().json;\n\n// Format line items as HTML table rows\nconst lineItemsHtml = invoice.line_items.map(item => `\n  <tr>\n    <td style=\"padding: 12px; border-bottom: 1px solid #eee;\">${item.description}</td>\n    <td style=\"padding: 12px; border-bottom: 1px solid #eee; text-align: center;\">${item.quantity}</td>\n    <td style=\"padding: 12px; border-bottom: 1px solid #eee; text-align: right;\">$${parseFloat(item.unit_price).toFixed(2)}</td>\n    <td style=\"padding: 12px; border-bottom: 1px solid #eee; text-align: right; font-weight: bold;\">$${parseFloat(item.amount).toFixed(2)}</td>\n  </tr>\n`).join('');\n\n// Format dates nicely\nconst invoiceDate = new Date(invoice.invoice_date).toLocaleDateString('en-US', { \n  year: 'numeric', month: 'long', day: 'numeric' \n});\nconst dueDate = new Date(invoice.due_date).toLocaleDateString('en-US', { \n  year: 'numeric', month: 'long', day: 'numeric' \n});\n\n// Generate payment link\nconst paymentLink = `https://armormobile.com/pay/${invoice.invoice_number}`;\n\n// Create HTML invoice\nconst htmlInvoice = `\n<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"UTF-8\">\n  <style>\n    body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 800px; margin: 0 auto; padding: 20px; }\n    .header { background: #2d5f3f; color: white; padding: 30px; margin-bottom: 30px; }\n    .company-name { font-size: 28px; font-weight: bold; margin-bottom: 5px; }\n    .invoice-title { font-size: 18px; opacity: 0.9; }\n    .invoice-details { display: flex; justify-content: space-between; margin-bottom: 30px; }\n    .section { margin-bottom: 20px; }\n    .section-title { font-size: 14px; font-weight: bold; color: #2d5f3f; margin-bottom: 10px; }\n    table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }\n    th { background: #f5f5f5; padding: 12px; text-align: left; font-weight: bold; border-bottom: 2px solid #2d5f3f; }\n    .totals-table { width: 300px; margin-left: auto; }\n    .totals-table td { padding: 8px; }\n    .total-row { font-size: 18px; font-weight: bold; color: #2d5f3f; border-top: 2px solid #2d5f3f; }\n    .payment-section { background: #f9f9f9; padding: 20px; border-left: 4px solid #2d5f3f; margin-top: 30px; }\n    .pay-button { display: inline-block; background: #2d5f3f; color: white; padding: 15px 30px; text-decoration: none; border-radius: 5px; font-weight: bold; margin-top: 10px; }\n    .footer { margin-top: 40px; padding-top: 20px; border-top: 1px solid #ddd; font-size: 12px; color: #777; text-align: center; }\n  </style>\n</head>\n<body>\n  <div class=\"header\">\n    <div class=\"company-name\">ARMOR MOBILE</div>\n    <div class=\"invoice-title\">Professional ${invoice.service_type} Services</div>\n  </div>\n  \n  <div class=\"invoice-details\">\n    <div class=\"section\">\n      <div class=\"section-title\">INVOICE TO:</div>\n      <div><strong>${invoice.customer_name}</strong></div>\n      <div>${invoice.customer_address.replace(/\\n/g, '<br>')}</div>\n      <div>${invoice.email}</div>\n      <div>${invoice.phone}</div>\n    </div>\n    <div class=\"section\" style=\"text-align: right;\">\n      <div class=\"section-title\">INVOICE DETAILS:</div>\n      <div><strong>Invoice #:</strong> ${invoice.invoice_number}</div>\n      <div><strong>Job #:</strong> ${invoice.job_number}</div>\n      <div><strong>Invoice Date:</strong> ${invoiceDate}</div>\n      <div><strong>Due Date:</strong> ${dueDate}</div>\n      <div style=\"color: #d9534f; font-weight: bold; margin-top: 10px;\">Amount Due: $${invoice.total_amount}</div>\n    </div>\n  </div>\n  \n  <div class=\"section\">\n    <div class=\"section-title\">SERVICES PROVIDED:</div>\n    <table>\n      <thead>\n        <tr>\n          <th>Description</th>\n          <th style=\"text-align: center; width: 80px;\">Qty</th>\n          <th style=\"text-align: right; width: 100px;\">Unit Price</th>\n          <th style=\"text-align: right; width: 100px;\">Amount</th>\n        </tr>\n      </thead>\n      <tbody>\n        ${lineItemsHtml}\n      </tbody>\n    </table>\n  </div>\n  \n  <table class=\"totals-table\">\n    <tr>\n      <td>Subtotal:</td>\n      <td style=\"text-align: right;\">$${invoice.subtotal}</td>\n    </tr>\n    <tr>\n      <td>Tax (${invoice.tax_rate}):</td>\n      <td style=\"text-align: right;\">$${invoice.tax_amount}</td>\n    </tr>\n    <tr class=\"total-row\">\n      <td>TOTAL DUE:</td>\n      <td style=\"text-align: right;\">$${invoice.total_amount}</td>\n    </tr>\n  </table>\n  \n  ${invoice.notes ? `\n  <div class=\"section\">\n    <div class=\"section-title\">NOTES:</div>\n    <div>${invoice.notes}</div>\n  </div>\n  ` : ''}\n  \n  <div class=\"payment-section\">\n    <div style=\"font-size: 16px; font-weight: bold; margin-bottom: 10px;\">💳 Pay Your Invoice Online</div>\n    <div>Make a secure payment using your credit card, debit card, or bank account.</div>\n    <a href=\"${paymentLink}\" class=\"pay-button\">PAY NOW - $${invoice.total_amount}</a>\n    <div style=\"margin-top: 15px; font-size: 12px; color: #666;\">\n      Or send payment to:<br>\n      <strong>Armor Mobile</strong><br>\n      [Your Business Address]<br>\n      Make checks payable to: Armor Mobile\n    </div>\n  </div>\n  \n  <div class=\"footer\">\n    Thank you for choosing Armor Mobile!<br>\n    Questions? Contact us at n.c.carter05@gmail.com or 913-242-9762\n  </div>\n</body>\n</html>\n`;\n\nreturn [{\n  json: {\n    ...invoice,\n    html_invoice: htmlInvoice,\n    payment_link: paymentLink\n  }\n}];"
+      },
+      "id": "generate-html-invoice",
+      "name": "Generate HTML Invoice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "invoices",
+        "data": {
+          "invoice_number": "={{ $json.invoice_number }}",
+          "job_id": "={{ $json.job_id }}",
+          "customer_id": "={{ $json.customer_id }}",
+          "invoice_date": "={{ $json.invoice_date }}",
+          "due_date": "={{ $json.due_date }}",
+          "subtotal": "={{ $json.subtotal }}",
+          "tax_rate": "={{ parseFloat($json.tax_rate) / 100 }}",
+          "tax_amount": "={{ $json.tax_amount }}",
+          "total_amount": "={{ $json.total_amount }}",
+          "amount_paid": "0.00",
+          "amount_due": "={{ $json.total_amount }}",
+          "payment_status": "pending",
+          "line_items": "={{ JSON.stringify($json.line_items) }}",
+          "html_content": "={{ $json.html_invoice }}",
+          "payment_link": "={{ $json.payment_link }}",
+          "sent_at": "={{ $now.toISOString() }}",
+          "reminder_count": "0"
+        },
+        "options": {}
+      },
+      "id": "save-invoice-db",
+      "name": "Save Invoice to Database",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1050, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "invoice",
+        "additionalFields": {
+          "customerRef": "={{ $json.customer_id }}",
+          "txnDate": "={{ $json.invoice_date }}",
+          "dueDate": "={{ $json.due_date }}",
+          "docNumber": "={{ $json.invoice_number }}",
+          "line": "={{ JSON.stringify($json.line_items.map((item, idx) => ({\n  Id: (idx + 1).toString(),\n  LineNum: idx + 1,\n  Description: item.description,\n  Amount: parseFloat(item.amount),\n  DetailType: 'SalesItemLineDetail',\n  SalesItemLineDetail: {\n    Qty: parseFloat(item.quantity),\n    UnitPrice: parseFloat(item.unit_price)\n  }\n}))) }}",
+          "txnTaxDetail": "={{ JSON.stringify({\n  TotalTax: parseFloat($json.tax_amount)\n}) }}"
+        }
+      },
+      "id": "sync-quickbooks",
+      "name": "Sync to QuickBooks",
+      "type": "n8n-nodes-base.quickbooks",
+      "typeVersion": 1,
+      "position": [1050, 450],
+      "credentials": {
+        "quickBooksOAuth2Api": {
+          "id": "5",
+          "name": "QuickBooks - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-phone",
+              "leftValue": "={{ $json.phone }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-contact-method",
+      "name": "Customer Has Phone?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sms",
+        "operation": "send",
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $json.phone }}",
+        "message": "Hi {{ $json.first_name }}, your invoice for {{ $json.service_type }} ({{ $json.invoice_number }}) is ready! Total: ${{ $json.total_amount }}. Pay online: {{ $json.payment_link }} - Armor Mobile",
+        "options": {}
+      },
+      "id": "send-invoice-sms",
+      "name": "Send Invoice SMS",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1450, 200],
+      "credentials": {
+        "twilioApi": {
+          "id": "2",
+          "name": "Twilio - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oauth2",
+        "fromEmail": "={{ $env.SENDER_EMAIL }}",
+        "toEmail": "={{ $json.email }}",
+        "subject": "Invoice {{ $json.invoice_number }} from Armor Mobile - ${{ $json.total_amount }} Due",
+        "emailType": "html",
+        "message": "={{ $json.html_invoice }}",
+        "options": {
+          "attachments": "data:application/pdf;base64,={{ $json.pdf_base64 }}"
+        }
+      },
+      "id": "send-invoice-email",
+      "name": "Send Invoice Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 1,
+      "position": [1450, 400],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "3",
+          "name": "Gmail - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "table": "jobs",
+        "updateKey": "id",
+        "columnToMatchOn": "id",
+        "valueToMatchOn": "={{ $json.job_id }}",
+        "data": {
+          "invoiced": "true",
+          "invoice_number": "={{ $json.invoice_number }}",
+          "invoice_sent_at": "={{ $now.toISOString() }}",
+          "updated_at": "={{ $now.toISOString() }}"
+        },
+        "options": {}
+      },
+      "id": "update-job-status",
+      "name": "Update Job as Invoiced",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1650, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payment-received",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-payment",
+      "name": "Webhook - Payment Received",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 700],
+      "webhookId": "armor-payment-received"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get invoice details\nSELECT \n  i.*,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone\nFROM invoices i\nJOIN leads l ON l.id = i.customer_id\nWHERE i.invoice_number = '{{ $json.invoice_number }}';",
+        "options": {}
+      },
+      "id": "get-invoice-for-payment",
+      "name": "Get Invoice Details",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [450, 700],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate payment details\nconst invoice = $input.first().json;\nconst payment = $('Webhook - Payment Received').first().json;\n\nconst amountPaid = parseFloat(invoice.amount_paid || 0);\nconst paymentAmount = parseFloat(payment.amount);\nconst newAmountPaid = amountPaid + paymentAmount;\nconst totalAmount = parseFloat(invoice.total_amount);\nconst newAmountDue = totalAmount - newAmountPaid;\n\n// Determine payment status\nlet paymentStatus = 'pending';\nif (newAmountDue <= 0) {\n  paymentStatus = 'paid';\n} else if (newAmountPaid > 0) {\n  paymentStatus = 'partial';\n}\n\nreturn [{\n  json: {\n    ...invoice,\n    payment_amount: paymentAmount.toFixed(2),\n    payment_method: payment.payment_method || 'online',\n    payment_reference: payment.transaction_id || payment.reference,\n    new_amount_paid: newAmountPaid.toFixed(2),\n    new_amount_due: Math.max(0, newAmountDue).toFixed(2),\n    payment_status: paymentStatus,\n    payment_date: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "process-payment",
+      "name": "Process Payment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 700]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "table": "invoices",
+        "updateKey": "id",
+        "columnToMatchOn": "invoice_number",
+        "valueToMatchOn": "={{ $json.invoice_number }}",
+        "data": {
+          "amount_paid": "={{ $json.new_amount_paid }}",
+          "amount_due": "={{ $json.new_amount_due }}",
+          "payment_status": "={{ $json.payment_status }}",
+          "last_payment_date": "={{ $json.payment_date }}",
+          "updated_at": "={{ $now.toISOString() }}"
+        },
+        "options": {}
+      },
+      "id": "update-invoice-payment",
+      "name": "Update Invoice Payment",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [850, 700],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "payments",
+        "data": {
+          "invoice_id": "={{ $json.id }}",
+          "invoice_number": "={{ $json.invoice_number }}",
+          "amount": "={{ $json.payment_amount }}",
+          "payment_method": "={{ $json.payment_method }}",
+          "payment_reference": "={{ $json.payment_reference }}",
+          "payment_date": "={{ $json.payment_date }}",
+          "notes": "Payment processed automatically"
+        },
+        "options": {}
+      },
+      "id": "log-payment",
+      "name": "Log Payment to Database",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1050, 700],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-paid",
+              "leftValue": "={{ $json.payment_status }}",
+              "rightValue": "paid",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-if-paid-full",
+      "name": "Invoice Paid in Full?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1250, 700]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sms",
+        "operation": "send",
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $json.phone }}",
+        "message": "✅ Payment received! Thank you {{ $json.first_name }}. Your invoice {{ $json.invoice_number }} is now PAID IN FULL. We appreciate your business! - Armor Mobile",
+        "options": {}
+      },
+      "id": "send-payment-confirmation",
+      "name": "Send Payment Confirmation",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1450, 600],
+      "credentials": {
+        "twilioApi": {
+          "id": "2",
+          "name": "Twilio - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "daily-reminder-check",
+      "name": "Daily Reminder Check (9am)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [250, 1100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find overdue invoices needing reminders\nSELECT \n  i.*,\n  l.first_name,\n  l.last_name,\n  l.email,\n  l.phone,\n  EXTRACT(DAY FROM (NOW() - i.due_date)) as days_overdue\nFROM invoices i\nJOIN leads l ON l.id = i.customer_id\nWHERE i.payment_status IN ('pending', 'partial')\n  AND i.due_date < NOW()\n  AND (\n    -- First reminder: 3 days overdue\n    (EXTRACT(DAY FROM (NOW() - i.due_date)) >= 3 AND i.reminder_count = 0)\n    OR\n    -- Second reminder: 7 days overdue\n    (EXTRACT(DAY FROM (NOW() - i.due_date)) >= 7 AND i.reminder_count = 1)\n    OR\n    -- Third reminder: 14 days overdue\n    (EXTRACT(DAY FROM (NOW() - i.due_date)) >= 14 AND i.reminder_count = 2)\n  )\nORDER BY i.due_date ASC;",
+        "options": {}
+      },
+      "id": "find-overdue-invoices",
+      "name": "Find Overdue Invoices",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [450, 1100],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-overdue",
+              "leftValue": "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-overdue",
+      "name": "Has Overdue Invoices?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [650, 1100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate polite reminder message based on reminder count\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const invoice = item.json;\n  const reminderNum = parseInt(invoice.reminder_count) + 1;\n  const daysOverdue = Math.floor(invoice.days_overdue);\n  const firstName = invoice.first_name || 'there';\n  \n  let smsMessage = '';\n  let emailSubject = '';\n  let urgency = 'polite';\n  \n  if (reminderNum === 1) {\n    // First reminder - friendly\n    smsMessage = `Hi ${firstName}, friendly reminder: Invoice ${invoice.invoice_number} for $${invoice.amount_due} was due ${daysOverdue} days ago. Pay easily: ${invoice.payment_link} - Armor Mobile`;\n    emailSubject = `Friendly Reminder: Invoice ${invoice.invoice_number} - $${invoice.amount_due}`;\n    urgency = 'polite';\n  } else if (reminderNum === 2) {\n    // Second reminder - polite but firmer\n    smsMessage = `Hi ${firstName}, this is a reminder that invoice ${invoice.invoice_number} ($${invoice.amount_due}) is now ${daysOverdue} days overdue. Please pay at your earliest convenience: ${invoice.payment_link} - Armor Mobile`;\n    emailSubject = `Payment Reminder: Invoice ${invoice.invoice_number} - ${daysOverdue} Days Overdue`;\n    urgency = 'firm';\n  } else {\n    // Third reminder - more urgent\n    smsMessage = `IMPORTANT: Invoice ${invoice.invoice_number} is ${daysOverdue} days overdue. Amount due: $${invoice.amount_due}. Please contact us or pay immediately: ${invoice.payment_link} - Armor Mobile`;\n    emailSubject = `URGENT: Invoice ${invoice.invoice_number} - ${daysOverdue} Days Past Due`;\n    urgency = 'urgent';\n  }\n  \n  results.push({\n    json: {\n      ...invoice,\n      reminder_number: reminderNum,\n      days_overdue: daysOverdue,\n      sms_message: smsMessage,\n      email_subject: emailSubject,\n      urgency: urgency\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "generate-reminder-message",
+      "name": "Generate Reminder Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 1000]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sms",
+        "operation": "send",
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $json.phone }}",
+        "message": "={{ $json.sms_message }}",
+        "options": {}
+      },
+      "id": "send-reminder-sms",
+      "name": "Send Reminder SMS",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1050, 900],
+      "credentials": {
+        "twilioApi": {
+          "id": "2",
+          "name": "Twilio - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oauth2",
+        "fromEmail": "={{ $env.SENDER_EMAIL }}",
+        "toEmail": "={{ $json.email }}",
+        "subject": "={{ $json.email_subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html_invoice }}",
+        "options": {}
+      },
+      "id": "send-reminder-email",
+      "name": "Send Reminder Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 1,
+      "position": [1050, 1100],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "3",
+          "name": "Gmail - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "table": "invoices",
+        "updateKey": "id",
+        "columnToMatchOn": "id",
+        "valueToMatchOn": "={{ $json.id }}",
+        "data": {
+          "reminder_count": "={{ $json.reminder_number }}",
+          "last_reminder_sent": "={{ $now.toISOString() }}",
+          "updated_at": "={{ $now.toISOString() }}"
+        },
+        "options": {}
+      },
+      "id": "update-reminder-count",
+      "name": "Update Reminder Count",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1250, 1000],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "reminder_log",
+        "data": {
+          "invoice_id": "={{ $json.id }}",
+          "invoice_number": "={{ $json.invoice_number }}",
+          "reminder_number": "={{ $json.reminder_number }}",
+          "days_overdue": "={{ $json.days_overdue }}",
+          "amount_due": "={{ $json.amount_due }}",
+          "sent_via": "sms_and_email",
+          "sent_at": "={{ $now.toISOString() }}",
+          "urgency": "={{ $json.urgency }}"
+        },
+        "options": {}
+      },
+      "id": "log-reminder",
+      "name": "Log Reminder Activity",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [1450, 1000],
+      "credentials": {
+        "supabaseApi": {
+          "id": "1",
+          "name": "Supabase - Armor Mobile"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook - Job Completed": {
+      "main": [
+        [
+          {
+            "node": "Get Job Details (Supabase)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Job Details (Supabase)": {
+      "main": [
+        [
+          {
+            "node": "Generate Invoice Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Invoice Data": {
+      "main": [
+        [
+          {
+            "node": "Generate HTML Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate HTML Invoice": {
+      "main": [
+        [
+          {
+            "node": "Save Invoice to Database",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sync to QuickBooks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Invoice to Database": {
+      "main": [
+        [
+          {
+            "node": "Customer Has Phone?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync to QuickBooks": {
+      "main": [
+        [
+          {
+            "node": "Customer Has Phone?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Customer Has Phone?": {
+      "main": [
+        [
+          {
+            "node": "Send Invoice SMS",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Invoice Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Invoice Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Invoice SMS": {
+      "main": [
+        [
+          {
+            "node": "Update Job as Invoiced",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Invoice Email": {
+      "main": [
+        [
+          {
+            "node": "Update Job as Invoiced",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Payment Received": {
+      "main": [
+        [
+          {
+            "node": "Get Invoice Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Invoice Details": {
+      "main": [
+        [
+          {
+            "node": "Process Payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Payment": {
+      "main": [
+        [
+          {
+            "node": "Update Invoice Payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Invoice Payment": {
+      "main": [
+        [
+          {
+            "node": "Log Payment to Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Payment to Database": {
+      "main": [
+        [
+          {
+            "node": "Invoice Paid in Full?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invoice Paid in Full?": {
+      "main": [
+        [
+          {
+            "node": "Send Payment Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily Reminder Check (9am)": {
+      "main": [
+        [
+          {
+            "node": "Find Overdue Invoices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Overdue Invoices": {
+      "main": [
+        [
+          {
+            "node": "Has Overdue Invoices?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Overdue Invoices?": {
+      "main": [
+        [
+          {
+            "node": "Generate Reminder Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Reminder Message": {
+      "main": [
+        [
+          {
+            "node": "Send Reminder SMS",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Reminder Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reminder SMS": {
+      "main": [
+        [
+          {
+            "node": "Update Reminder Count",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reminder Email": {
+      "main": [
+        [
+          {
+            "node": "Update Reminder Count",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Reminder Count": {
+      "main": [
+        [
+          {
+            "node": "Log Reminder Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-11-09T00:00:00.000Z",
+  "versionId": "1"
+}

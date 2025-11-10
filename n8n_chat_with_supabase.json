@@ -1,0 +1,168 @@
+{
+  "name": "RFP Chat with Supabase Storage",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-chat",
+      "name": "Webhook: AI Chat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "rfp-chat-webhook"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "rfps",
+        "returnAll": false,
+        "options": {
+          "queryName": "get_rfp_by_id"
+        },
+        "filterType": "manual",
+        "matchType": "matchExact",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "keyValue": "={{ $json.body.rfp_id }}"
+            }
+          ]
+        }
+      },
+      "id": "supabase-get-rfp",
+      "name": "Supabase: Get RFP",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [460, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "your-supabase-credential-id",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare context for OpenAI\nconst webhookData = $('Webhook: AI Chat').item.json.body;\nconst rfpData = $json;\n\n// Supabase returns an array, get first item\nconst rfp = Array.isArray(rfpData) ? rfpData[0] : rfpData;\n\nif (!rfp) {\n  throw new Error('RFP not found in Supabase');\n}\n\nconst question = webhookData.question || '';\nconst full_text = rfp.full_text || '';\nconst project_name = rfp.project_name || 'Unknown Project';\nconst budget = rfp.budget || 0;\nconst timeline_days = rfp.timeline_days || 0;\nconst scope = rfp.scope || [];\nconst industry = rfp.industry || '';\nconst geo = rfp.geo || '';\n\n// Format scope as string if it's an array\nconst scopeText = Array.isArray(scope) ? scope.join(', ') : scope;\n\nreturn {\n  json: {\n    question: question,\n    full_text: full_text,\n    project_name: project_name,\n    budget: budget,\n    timeline_days: timeline_days,\n    scope: scopeText,\n    industry: industry,\n    geo: geo\n  }\n};"
+      },
+      "id": "code-prepare-context",
+      "name": "Prepare Chat Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "model": "gpt-3.5-turbo",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 500
+        },
+        "text": "=You are an RFP analysis assistant. Answer questions about this RFP based on the provided information.\n\nRFP FULL TEXT:\n{{ $json.full_text }}\n\nPROJECT DETAILS:\n- Project Name: {{ $json.project_name }}\n- Budget: ${{ $json.budget }}\n- Timeline: {{ $json.timeline_days }} days\n- Industry: {{ $json.industry }}\n- Geography: {{ $json.geo }}\n- Scope of Work: {{ $json.scope }}\n\nUSER QUESTION:\n{{ $json.question }}\n\nProvide a clear, specific answer based on the RFP text and project details above. If the information is in the RFP text, quote relevant sections."
+      },
+      "id": "openai-chat",
+      "name": "OpenAI: Answer Question",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "your-openai-credential-id",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract the answer from OpenAI response\nconst response = $json;\n\nlet answer = '';\n\nif (typeof response === 'string') {\n  answer = response;\n} else if (response.output) {\n  answer = response.output;\n} else if (response.text) {\n  answer = response.text;\n} else if (response.content) {\n  answer = response.content;\n} else if (response.message && response.message.content) {\n  answer = response.message.content;\n} else {\n  answer = 'No response generated';\n}\n\nreturn {\n  json: {\n    answer: answer\n  }\n};"
+      },
+      "id": "code-format-response",
+      "name": "Format Chat Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"answer\": $json.answer } }}"
+      },
+      "id": "respond-webhook",
+      "name": "Respond: Chat Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: AI Chat": {
+      "main": [
+        [
+          {
+            "node": "Supabase: Get RFP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supabase: Get RFP": {
+      "main": [
+        [
+          {
+            "node": "Prepare Chat Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Chat Context": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Answer Question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Answer Question": {
+      "main": [
+        [
+          {
+            "node": "Format Chat Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Chat Response": {
+      "main": [
+        [
+          {
+            "node": "Respond: Chat Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-10-26T12:00:00.000Z",
+  "versionId": "1"
+}

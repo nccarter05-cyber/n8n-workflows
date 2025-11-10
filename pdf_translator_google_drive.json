@@ -1,0 +1,445 @@
+{
+  "name": "PDF Translator - Google Drive Auto",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "list",
+        "folderId": {
+          "__rl": true,
+          "value": "={{ $json.folderId || 'root' }}",
+          "mode": "id"
+        },
+        "filters": {
+          "query": "mimeType='application/pdf' and trashed=false and name contains 'TRANSLATE'"
+        },
+        "options": {
+          "fields": [
+            "id",
+            "name",
+            "mimeType",
+            "createdTime",
+            "modifiedTime"
+          ]
+        }
+      },
+      "id": "list-pdfs-to-translate",
+      "name": "Find PDFs to Translate",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [450, 300],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "1",
+          "name": "Google Drive"
+        }
+      },
+      "notes": "Finds PDFs with 'TRANSLATE' in filename"
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "googleFileConversion": {
+            "conversion": {
+              "doNotConvert": true
+            }
+          }
+        }
+      },
+      "id": "download-pdf",
+      "name": "Download PDF from Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [650, 300],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "1",
+          "name": "Google Drive"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "binaryPropertyName": "data",
+        "options": {}
+      },
+      "id": "extract-pdf-text",
+      "name": "Extract PDF Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Extract filename and determine target language\nconst filename = $input.first().json.name;\nconst pdfText = $input.first().json.text;\nconst fileId = $input.first().json.id;\n\n// Extract target language from filename\n// Examples: \"mybook_TRANSLATE_Spanish.pdf\" or \"book_TRANSLATE_FR.pdf\"\nconst languageMatch = filename.match(/TRANSLATE[_-]([A-Za-z]+)/i);\nlet targetLanguage = 'Spanish'; // Default\n\nif (languageMatch) {\n  const lang = languageMatch[1].toLowerCase();\n  \n  // Map common language codes\n  const langMap = {\n    'es': 'Spanish', 'spanish': 'Spanish',\n    'fr': 'French', 'french': 'French',\n    'de': 'German', 'german': 'German',\n    'it': 'Italian', 'italian': 'Italian',\n    'pt': 'Portuguese', 'portuguese': 'Portuguese',\n    'ja': 'Japanese', 'japanese': 'Japanese',\n    'zh': 'Chinese', 'chinese': 'Chinese',\n    'ko': 'Korean', 'korean': 'Korean',\n    'ru': 'Russian', 'russian': 'Russian',\n    'ar': 'Arabic', 'arabic': 'Arabic'\n  };\n  \n  targetLanguage = langMap[lang] || lang.charAt(0).toUpperCase() + lang.slice(1);\n}\n\n// Configuration for chunking\nconst MAX_CHARS_PER_CHUNK = 3000;\nconst OVERLAP_CHARS = 200;\n\n// Split text into paragraphs\nconst paragraphs = pdfText.split(/\\n\\n+/);\n\nlet chunks = [];\nlet currentChunk = '';\nlet chunkIndex = 0;\n\nparagraphs.forEach((paragraph, idx) => {\n  if (currentChunk.length + paragraph.length > MAX_CHARS_PER_CHUNK && currentChunk.length > 0) {\n    chunks.push({\n      chunkIndex: chunkIndex,\n      text: currentChunk.trim(),\n      isFirst: chunkIndex === 0,\n      isLast: false\n    });\n    \n    const words = currentChunk.split(' ');\n    const overlapText = words.slice(-30).join(' ');\n    currentChunk = overlapText + '\\n\\n' + paragraph;\n    chunkIndex++;\n  } else {\n    currentChunk += (currentChunk ? '\\n\\n' : '') + paragraph;\n  }\n});\n\nif (currentChunk.trim()) {\n  chunks.push({\n    chunkIndex: chunkIndex,\n    text: currentChunk.trim(),\n    isFirst: chunkIndex === 0,\n    isLast: true\n  });\n}\n\nif (chunks.length > 0) {\n  chunks[chunks.length - 1].isLast = true;\n}\n\nreturn chunks.map(chunk => ({\n  json: {\n    ...chunk,\n    targetLanguage: targetLanguage,\n    totalChunks: chunks.length,\n    originalFilename: filename,\n    originalFileId: fileId,\n    charCount: chunk.text.length\n  }\n}));"
+      },
+      "id": "prepare-chunks",
+      "name": "Prepare Chunks & Extract Language",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 300]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4-turbo-preview",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "=You are an expert translator specializing in book translation. Your task is to translate the provided text to {{ $json.targetLanguage }} while:\n\n1. Preserving the original structure, formatting, and paragraph breaks\n2. Maintaining the author's tone and style\n3. Keeping proper nouns, titles, and character names consistent\n4. Preserving any special formatting markers like headings or emphasis\n5. Ensuring natural, fluent translation that reads well in the target language\n\n{{ $json.isFirst ? 'This is the FIRST chunk of the book. Set the tone and style for the entire translation.' : '' }}\n{{ $json.isLast ? 'This is the FINAL chunk. Ensure a proper conclusion.' : '' }}\n{{ !$json.isFirst && !$json.isLast ? 'This is chunk ' + $json.chunkIndex + ' of ' + $json.totalChunks + '. Maintain consistency with previous translations.' : '' }}\n\nTranslate ONLY the text provided. Do not add commentary, explanations, or notes. Output only the translated text."
+            },
+            {
+              "role": "user",
+              "content": "={{ $json.text }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 4000
+        }
+      },
+      "id": "translate-chunk",
+      "name": "Translate via ChatGPT",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [1250, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "const delay = ms => new Promise(resolve => setTimeout(resolve, ms));\nawait delay(2000);\nreturn $input.all();"
+      },
+      "id": "rate-limiter",
+      "name": "Rate Limiter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Aggregate all translated chunks\nconst allItems = $input.all();\nconst sortedItems = allItems.sort((a, b) => a.json.chunkIndex - b.json.chunkIndex);\n\nconst translatedChunks = sortedItems.map(item => {\n  const translation = item.json.message?.content || item.json.text || '';\n  return translation.trim();\n});\n\nconst fullTranslatedText = translatedChunks.join('\\n\\n');\nconst metadata = sortedItems[0].json;\n\nreturn [{\n  json: {\n    translatedText: fullTranslatedText,\n    originalFilename: metadata.originalFilename,\n    originalFileId: metadata.originalFileId,\n    targetLanguage: metadata.targetLanguage,\n    totalChunks: metadata.totalChunks,\n    totalCharacters: fullTranslatedText.length,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "aggregate-translations",
+      "name": "Aggregate Translations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 300]
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "title": "={{ $json.originalFilename.replace('.pdf', '').replace('TRANSLATE', 'TRANSLATED') + ' - ' + $json.targetLanguage }}",
+        "documentText": "={{ $json.translatedText }}",
+        "options": {}
+      },
+      "id": "create-google-doc",
+      "name": "Create Google Doc",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [1850, 200],
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "1",
+          "name": "Google Docs"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Format translated text for better document structure\nconst translatedText = $input.first().json.translatedText;\nconst lines = translatedText.split('\\n');\n\n// Create formatted content with basic structure detection\nlet formattedText = '';\n\nlines.forEach(line => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  \n  // Check if line is likely a heading\n  const isHeading = trimmed.length < 100 && \n                    (trimmed === trimmed.toUpperCase() || \n                     /^(Chapter|CHAPTER|Capítulo|CAPÍTULO|Part|PART|Parte|PARTE|Chapitre|CHAPITRE)/.test(trimmed));\n  \n  if (isHeading) {\n    formattedText += '\\n\\n' + trimmed + '\\n\\n';\n  } else {\n    formattedText += trimmed + '\\n\\n';\n  }\n});\n\nreturn [{\n  json: {\n    ...($input.first().json),\n    translatedText: formattedText.trim()\n  }\n}];"
+      },
+      "id": "format-text",
+      "name": "Format Text Structure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1750, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Create HTML content for PDF export\nconst content = $input.first().json;\nconst translatedText = content.translatedText;\nconst lines = translatedText.split('\\n');\n\nlet htmlContent = `<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"UTF-8\">\n    <title>${content.originalFilename.replace('.pdf', '')} - ${content.targetLanguage}</title>\n    <style>\n        @page {\n            margin: 2cm;\n        }\n        body {\n            font-family: 'Georgia', 'Times New Roman', serif;\n            line-height: 1.6;\n            color: #333;\n            max-width: 800px;\n            margin: 0 auto;\n            padding: 20px;\n        }\n        h1 {\n            font-size: 24pt;\n            font-weight: bold;\n            margin-top: 2em;\n            margin-bottom: 1em;\n            text-align: center;\n        }\n        p {\n            margin-bottom: 1em;\n            text-align: justify;\n            font-size: 12pt;\n        }\n        .metadata {\n            font-size: 10pt;\n            color: #666;\n            text-align: center;\n            margin-bottom: 3em;\n            padding-bottom: 1em;\n            border-bottom: 1px solid #ccc;\n        }\n    </style>\n</head>\n<body>\n    <div class=\"metadata\">\n        <p>Translated to ${content.targetLanguage}</p>\n        <p>${new Date(content.timestamp).toLocaleDateString()}</p>\n    </div>\n`;\n\nlines.forEach(line => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  \n  const isHeading = trimmed.length < 100 && \n                    (trimmed === trimmed.toUpperCase() || \n                     /^(Chapter|CHAPTER|Capítulo|Part|Chapitre)/.test(trimmed));\n  \n  if (isHeading) {\n    htmlContent += `    <h1>${trimmed}</h1>\\n`;\n  } else {\n    htmlContent += `    <p>${trimmed}</p>\\n`;\n  }\n});\n\nhtmlContent += `</body>\\n</html>`;\n\nreturn [{\n  json: {\n    ...content,\n    html: htmlContent\n  },\n  binary: {\n    data: {\n      data: Buffer.from(htmlContent).toString('base64'),\n      mimeType: 'text/html',\n      fileName: content.originalFilename.replace('.pdf', '_translated.html')\n    }\n  }\n}];"
+      },
+      "id": "create-html",
+      "name": "Create HTML for PDF",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1850, 400]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "upload",
+        "name": "={{ $json.originalFilename.replace('.pdf', '').replace('TRANSLATE', 'TRANSLATED') + '_' + $json.targetLanguage + '.pdf' }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "options": {
+          "mimeType": "application/pdf"
+        }
+      },
+      "id": "upload-pdf-to-drive",
+      "name": "Upload PDF to Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [2050, 400],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "1",
+          "name": "Google Drive"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://api.cloudconvert.com/v2/convert",
+        "method": "POST",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "cloudConvertApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"tasks\": {\n    \"import-html\": {\n      \"operation\": \"import/base64\",\n      \"file\": \"{{ $binary.data.data }}\",\n      \"filename\": \"{{ $json.originalFilename.replace('.pdf', '.html') }}\"\n    },\n    \"convert-to-pdf\": {\n      \"operation\": \"convert\",\n      \"input\": \"import-html\",\n      \"output_format\": \"pdf\",\n      \"engine\": \"chrome\"\n    },\n    \"export-pdf\": {\n      \"operation\": \"export/url\",\n      \"input\": \"convert-to-pdf\"\n    }\n  }\n}",
+        "options": {}
+      },
+      "id": "convert-html-to-pdf",
+      "name": "Convert HTML to PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1950, 400],
+      "credentials": {
+        "cloudConvertApi": {
+          "id": "1",
+          "name": "CloudConvert API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "update",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.originalFileId }}",
+          "mode": "id"
+        },
+        "updateFields": {
+          "name": "={{ $json.originalFilename.replace('TRANSLATE', 'PROCESSED') }}"
+        }
+      },
+      "id": "rename-original-pdf",
+      "name": "Rename Original PDF",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [2250, 300],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "1",
+          "name": "Google Drive"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 📁 Google Drive PDF Translator\n\n**How It Works:**\n\n1. **Schedule:** Runs every 15 minutes\n2. **Searches:** For PDFs with \"TRANSLATE\" in filename\n3. **Extracts:** Language from filename\n   - `book_TRANSLATE_Spanish.pdf`\n   - `doc_TRANSLATE_FR.pdf`\n4. **Translates:** Via GPT-4 with chunking\n5. **Creates:** \n   - Google Doc (editable)\n   - PDF (formatted)\n6. **Renames:** Original to \"PROCESSED\"\n\n**Usage:**\n1. Upload PDF to Google Drive\n2. Rename: `yourbook_TRANSLATE_Spanish.pdf`\n3. Wait 15 min (or trigger manually)\n4. Find translated doc + PDF in Drive!\n\n**Supported Languages:**\nSpanish, French, German, Italian, Portuguese, Japanese, Chinese, Korean, Russian, Arabic\n\n**File Naming:**\n- `mybook_TRANSLATE_ES.pdf` ✅\n- `mybook_TRANSLATE_Spanish.pdf` ✅\n- `mybook_TRANSLATE_french.pdf` ✅",
+        "height": 520,
+        "width": 380
+      },
+      "id": "sticky-note",
+      "name": "Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [240, 480]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Find PDFs to Translate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find PDFs to Translate": {
+      "main": [
+        [
+          {
+            "node": "Download PDF from Drive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download PDF from Drive": {
+      "main": [
+        [
+          {
+            "node": "Extract PDF Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF Text": {
+      "main": [
+        [
+          {
+            "node": "Prepare Chunks & Extract Language",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Chunks & Extract Language": {
+      "main": [
+        [
+          {
+            "node": "Translate via ChatGPT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Translate via ChatGPT": {
+      "main": [
+        [
+          {
+            "node": "Rate Limiter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limiter": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Translations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Translations": {
+      "main": [
+        [
+          {
+            "node": "Format Text Structure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Text Structure": {
+      "main": [
+        [
+          {
+            "node": "Create Google Doc",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Create HTML for PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Google Doc": {
+      "main": [
+        [
+          {
+            "node": "Rename Original PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create HTML for PDF": {
+      "main": [
+        [
+          {
+            "node": "Convert HTML to PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert HTML to PDF": {
+      "main": [
+        [
+          {
+            "node": "Upload PDF to Drive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload PDF to Drive": {
+      "main": [
+        [
+          {
+            "node": "Rename Original PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "id": "pdf-translator-google-drive",
+  "meta": {
+    "instanceId": "n8n-pdf-translator-gdrive"
+  },
+  "tags": []
+}

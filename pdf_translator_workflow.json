@@ -1,0 +1,336 @@
+{
+  "name": "PDF Book Translator via ChatGPT",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "translate-book",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook - Upload PDF",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "webhookId": "pdf-translator"
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "binaryPropertyName": "data",
+        "options": {}
+      },
+      "id": "extract-pdf-text",
+      "name": "Extract PDF Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "mode": "jsonToBinary",
+        "convertAllData": false,
+        "sourceKey": "data",
+        "options": {
+          "mimeType": "application/pdf",
+          "fileName": "={{ $json.filename || 'uploaded.pdf' }}"
+        }
+      },
+      "id": "convert-to-binary",
+      "name": "Convert PDF to Binary",
+      "type": "n8n-nodes-base.moveBinaryData",
+      "typeVersion": 1,
+      "position": [350, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Extract text and prepare for chunking\nconst pdfText = $input.first().json.text;\nconst targetLanguage = $input.first().json.targetLanguage || 'Spanish';\nconst originalFilename = $input.first().json.filename || 'book.pdf';\n\n// Configuration\nconst MAX_CHARS_PER_CHUNK = 3000; // Safe limit for GPT-4\nconst OVERLAP_CHARS = 200; // Overlap to maintain context\n\n// Split text into paragraphs first to avoid breaking mid-sentence\nconst paragraphs = pdfText.split(/\\n\\n+/);\n\nlet chunks = [];\nlet currentChunk = '';\nlet chunkIndex = 0;\n\nparagraphs.forEach((paragraph, idx) => {\n  // If adding this paragraph exceeds limit, save current chunk\n  if (currentChunk.length + paragraph.length > MAX_CHARS_PER_CHUNK && currentChunk.length > 0) {\n    chunks.push({\n      chunkIndex: chunkIndex,\n      text: currentChunk.trim(),\n      isFirst: chunkIndex === 0,\n      isLast: false\n    });\n    \n    // Start new chunk with overlap from previous\n    const words = currentChunk.split(' ');\n    const overlapText = words.slice(-30).join(' '); // Last ~30 words for context\n    currentChunk = overlapText + '\\n\\n' + paragraph;\n    chunkIndex++;\n  } else {\n    currentChunk += (currentChunk ? '\\n\\n' : '') + paragraph;\n  }\n});\n\n// Add final chunk\nif (currentChunk.trim()) {\n  chunks.push({\n    chunkIndex: chunkIndex,\n    text: currentChunk.trim(),\n    isFirst: chunkIndex === 0,\n    isLast: true\n  });\n}\n\n// Mark the last chunk\nif (chunks.length > 0) {\n  chunks[chunks.length - 1].isLast = true;\n}\n\n// Return all chunks with metadata\nreturn chunks.map(chunk => ({\n  json: {\n    ...chunk,\n    targetLanguage: targetLanguage,\n    totalChunks: chunks.length,\n    originalFilename: originalFilename,\n    charCount: chunk.text.length\n  }\n}));"
+      },
+      "id": "chunk-text",
+      "name": "Chunk Text for Translation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4-turbo-preview",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "=You are an expert translator specializing in book translation. Your task is to translate the provided text to {{ $json.targetLanguage }} while:\n\n1. Preserving the original structure, formatting, and paragraph breaks\n2. Maintaining the author's tone and style\n3. Keeping proper nouns, titles, and character names consistent\n4. Preserving any special formatting markers like headings or emphasis\n5. Ensuring natural, fluent translation that reads well in the target language\n\n{{ $json.isFirst ? 'This is the FIRST chunk of the book. Set the tone and style for the entire translation.' : '' }}\n{{ $json.isLast ? 'This is the FINAL chunk. Ensure a proper conclusion.' : '' }}\n{{ !$json.isFirst && !$json.isLast ? 'This is chunk ' + $json.chunkIndex + ' of ' + $json.totalChunks + '. Maintain consistency with previous translations.' : '' }}\n\nTranslate ONLY the text provided. Do not add commentary, explanations, or notes. Output only the translated text."
+            },
+            {
+              "role": "user",
+              "content": "={{ $json.text }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 4000
+        }
+      },
+      "id": "translate-chunk",
+      "name": "Translate via ChatGPT",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [850, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Wait to ensure proper rate limiting\nconst delay = ms => new Promise(resolve => setTimeout(resolve, ms));\n\n// Add 2 second delay between API calls to avoid rate limits\nawait delay(2000);\n\nreturn $input.all();"
+      },
+      "id": "rate-limiter",
+      "name": "Rate Limiter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Aggregate all translated chunks back together\nconst allItems = $input.all();\n\n// Sort by chunk index to ensure correct order\nconst sortedItems = allItems.sort((a, b) => a.json.chunkIndex - b.json.chunkIndex);\n\n// Extract translated text from ChatGPT responses\nconst translatedChunks = sortedItems.map(item => {\n  // The translation is in the message content from ChatGPT\n  const translation = item.json.message?.content || item.json.text || '';\n  return translation.trim();\n});\n\n// Join all chunks with double newlines to preserve paragraph structure\nconst fullTranslatedText = translatedChunks.join('\\n\\n');\n\n// Get metadata from first item\nconst metadata = sortedItems[0].json;\n\nreturn [{\n  json: {\n    translatedText: fullTranslatedText,\n    originalFilename: metadata.originalFilename,\n    targetLanguage: metadata.targetLanguage,\n    totalChunks: metadata.totalChunks,\n    totalCharacters: fullTranslatedText.length,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "aggregate-translations",
+      "name": "Aggregate Translations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "operation": "convert",
+        "format": "docx",
+        "options": {
+          "fileName": "={{ $json.originalFilename.replace('.pdf', '') }}_{{ $json.targetLanguage }}_translated.docx"
+        }
+      },
+      "id": "create-word-doc",
+      "name": "Create Word Document",
+      "type": "n8n-nodes-base.microsoftWord",
+      "typeVersion": 1,
+      "position": [1450, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Convert translated text to DOCX format using docx library approach\nconst translatedText = $input.first().json.translatedText;\nconst filename = $input.first().json.originalFilename.replace('.pdf', '') + '_' + $input.first().json.targetLanguage + '_translated.docx';\n\n// Split into paragraphs and detect headings\nconst lines = translatedText.split('\\n');\nconst docContent = [];\n\nlines.forEach(line => {\n  const trimmed = line.trim();\n  if (!trimmed) return; // Skip empty lines\n  \n  // Detect if line is a heading (short, possibly all caps or title case)\n  const isHeading = trimmed.length < 100 && \n                    (trimmed === trimmed.toUpperCase() || \n                     /^(Chapter|CHAPTER|Capítulo|CAPÍTULO|Part|PART|Parte|PARTE)/.test(trimmed));\n  \n  docContent.push({\n    type: isHeading ? 'heading' : 'paragraph',\n    text: trimmed\n  });\n});\n\n// Create structured document data\nconst documentData = {\n  content: docContent,\n  filename: filename,\n  metadata: {\n    title: filename.replace('.docx', ''),\n    language: $input.first().json.targetLanguage,\n    created: new Date().toISOString()\n  }\n};\n\nreturn [{\n  json: documentData\n}];"
+      },
+      "id": "format-document",
+      "name": "Format Document Structure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1350, 300]
+    },
+    {
+      "parameters": {
+        "operation": "writeFile",
+        "fileName": "={{ $json.filename }}",
+        "dataPropertyName": "translatedText",
+        "options": {
+          "encoding": "utf8"
+        }
+      },
+      "id": "save-as-docx",
+      "name": "Convert to DOCX",
+      "type": "n8n-nodes-base.files",
+      "typeVersion": 1,
+      "position": [1550, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Use Python-docx approach via HTTP request to conversion service\n// OR use mammoth.js style conversion\n\nconst content = $input.first().json;\nconst filename = content.filename;\n\n// Create HTML representation first\nlet htmlContent = `\n<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"UTF-8\">\n    <style>\n        body { font-family: 'Times New Roman', serif; line-height: 1.6; margin: 2cm; }\n        h1, h2, h3 { font-weight: bold; margin-top: 1em; margin-bottom: 0.5em; }\n        h1 { font-size: 24pt; }\n        h2 { font-size: 18pt; }\n        p { margin-bottom: 1em; text-align: justify; }\n    </style>\n</head>\n<body>\n`;\n\ncontent.content.forEach(item => {\n  if (item.type === 'heading') {\n    htmlContent += `<h1>${item.text}</h1>\\n`;\n  } else {\n    htmlContent += `<p>${item.text}</p>\\n`;\n  }\n});\n\nhtmlContent += `\n</body>\n</html>\n`;\n\nreturn [{\n  json: {\n    html: htmlContent,\n    filename: filename,\n    metadata: content.metadata\n  },\n  binary: {\n    data: {\n      data: Buffer.from(htmlContent).toString('base64'),\n      mimeType: 'text/html',\n      fileName: filename.replace('.docx', '.html')\n    }\n  }\n}];"
+      },
+      "id": "create-html-intermediate",
+      "name": "Create HTML Document",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://api.cloudconvert.com/v2/convert",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"input_format\": \"html\",\n  \"output_format\": \"docx\",\n  \"file\": \"{{ $json.html }}\",\n  \"filename\": \"{{ $json.filename }}\"\n}",
+        "options": {}
+      },
+      "id": "convert-html-to-docx",
+      "name": "Convert HTML to DOCX",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1650, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              },
+              {
+                "name": "Content-Disposition",
+                "value": "=attachment; filename=\"{{ $json.filename }}\""
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-with-docx",
+      "name": "Return DOCX File",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1850, 300]
+    },
+    {
+      "parameters": {
+        "content": "## PDF Book Translator Workflow\n\n**Status:** Ready\n\nThis workflow:\n1. Accepts PDF upload via webhook\n2. Extracts text from PDF\n3. Chunks text intelligently (3000 chars/chunk with overlap)\n4. Translates each chunk via ChatGPT GPT-4\n5. Rate limits API calls (2 sec delay)\n6. Reassembles translated chunks\n7. Formats as structured document\n8. Converts to DOCX with preserved formatting\n9. Returns downloadable Word file\n\n**Webhook URL:** Will be generated when activated\n\n**To Test:**\n```bash\ncurl -X POST https://your-n8n-instance/webhook/translate-book \\\n  -F \"file=@sample.pdf\" \\\n  -F \"targetLanguage=Spanish\" \\\n  --output translated.docx\n```",
+        "height": 400,
+        "width": 350
+      },
+      "id": "sticky-note",
+      "name": "Workflow Documentation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [240, 480]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook - Upload PDF": {
+      "main": [
+        [
+          {
+            "node": "Convert PDF to Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert PDF to Binary": {
+      "main": [
+        [
+          {
+            "node": "Extract PDF Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF Text": {
+      "main": [
+        [
+          {
+            "node": "Chunk Text for Translation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunk Text for Translation": {
+      "main": [
+        [
+          {
+            "node": "Translate via ChatGPT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Translate via ChatGPT": {
+      "main": [
+        [
+          {
+            "node": "Rate Limiter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limiter": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Translations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Translations": {
+      "main": [
+        [
+          {
+            "node": "Format Document Structure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Document Structure": {
+      "main": [
+        [
+          {
+            "node": "Create HTML Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create HTML Document": {
+      "main": [
+        [
+          {
+            "node": "Convert HTML to DOCX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert HTML to DOCX": {
+      "main": [
+        [
+          {
+            "node": "Return DOCX File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "id": "pdf-book-translator",
+  "meta": {
+    "instanceId": "n8n-pdf-translator"
+  },
+  "tags": []
+}

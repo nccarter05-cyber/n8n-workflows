@@ -1,0 +1,178 @@
+{
+  "name": "RFP Chat - Supabase Version",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-chat",
+      "name": "Webhook: AI Chat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "chat"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "rfps",
+        "returnAll": false,
+        "limit": 1,
+        "filterType": "manual",
+        "matchType": "matchExact",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "keyValue": "={{ $json.body.rfp_id }}"
+            }
+          ]
+        }
+      },
+      "id": "supabase-get",
+      "name": "Supabase: Get RFP",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [460, 300],
+      "credentials": {
+        "supabaseApi": {
+          "id": "YOUR_SUPABASE_CREDENTIAL_ID",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get data from Supabase\nconst webhookData = $('Webhook: AI Chat').item.json.body;\nconst supabaseResult = $json;\n\n// Supabase returns an array, get first item\nconst rfp = Array.isArray(supabaseResult) ? supabaseResult[0] : supabaseResult;\n\nif (!rfp) {\n  throw new Error('RFP not found in Supabase');\n}\n\nreturn {\n  json: {\n    question: webhookData.question,\n    full_text: rfp.full_text || '',\n    project_name: rfp.project_name || '',\n    budget: rfp.budget || 0,\n    timeline_days: rfp.timeline_days || 0,\n    scope: Array.isArray(rfp.scope) ? rfp.scope.join(', ') : (typeof rfp.scope === 'string' ? rfp.scope : ''),\n    industry: rfp.industry || '',\n    geo: rfp.geo || ''\n  }\n};"
+      },
+      "id": "code-prepare",
+      "name": "Prepare Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-3.5-turbo",
+          "mode": "list",
+          "cachedResultName": "GPT-3.5-TURBO"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are an RFP analysis assistant. Answer questions about this RFP based on the provided information.\n\nRFP FULL TEXT:\n{{ $json.full_text }}\n\nPROJECT DETAILS:\n- Project Name: {{ $json.project_name }}\n- Budget: ${{ $json.budget }}\n- Timeline: {{ $json.timeline_days }} days\n- Industry: {{ $json.industry }}\n- Geography: {{ $json.geo }}\n- Scope of Work: {{ $json.scope }}\n\nUSER QUESTION:\n{{ $json.question }}\n\nProvide a clear, specific answer based on the RFP text and project details above. If the information is in the RFP text, quote relevant sections."
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 500,
+          "temperature": 0.7
+        }
+      },
+      "id": "openai-answer",
+      "name": "OpenAI: Answer Question",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract answer from OpenAI response\nconst response = $input.item.json;\n\nlet answer = '';\n\nif (typeof response === 'string') {\n  answer = response;\n} else if (response.response) {\n  answer = response.response;\n} else if (response.message) {\n  answer = response.message;\n} else if (response.output) {\n  answer = response.output;\n} else if (response.text) {\n  answer = response.text;\n} else if (response.content) {\n  answer = response.content;\n} else {\n  answer = 'No response generated';\n}\n\nreturn {\n  json: {\n    answer: answer\n  }\n};"
+      },
+      "id": "code-format",
+      "name": "Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"answer\": $json.answer } }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond: Chat Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: AI Chat": {
+      "main": [
+        [
+          {
+            "node": "Supabase: Get RFP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supabase: Get RFP": {
+      "main": [
+        [
+          {
+            "node": "Prepare Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Context": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Answer Question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Answer Question": {
+      "main": [
+        [
+          {
+            "node": "Format Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Response": {
+      "main": [
+        [
+          {
+            "node": "Respond: Chat Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-10-29T00:00:00.000Z",
+  "versionId": "1"
+}

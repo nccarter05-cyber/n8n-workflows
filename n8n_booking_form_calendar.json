@@ -1,0 +1,186 @@
+{
+  "name": "Booking Form - Google Calendar Integration",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "booking-form",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "booking-form-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the booking data from the webhook\nconst bookingData = $json.body || $json;\n\n// Extract all fields\nconst name = bookingData.name || '';\nconst email = bookingData.email || '';\nconst phone = bookingData.phone || '';\nconst bookingType = bookingData.bookingType || '';\nconst preferredDate = bookingData.preferredDate || '';\nconst preferredTime = bookingData.preferredTime || '';\nconst duration = parseInt(bookingData.duration) || 60; // Default to 60 minutes\nconst eventTitle = bookingData.eventTitle || 'Demo Call';\nconst message = bookingData.message || '';\nconst formType = bookingData.formType || '';\nconst timestamp = bookingData.timestamp || new Date().toISOString();\n\n// Validate it's a booking form\nif (formType !== 'booking') {\n  throw new Error('Invalid form type. Expected \"booking\"');\n}\n\n// Validate required fields\nif (!name || !email || !preferredDate || !preferredTime) {\n  throw new Error('Missing required fields: name, email, preferredDate, or preferredTime');\n}\n\n// Validate email format\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nif (!emailRegex.test(email)) {\n  throw new Error('Invalid email format');\n}\n\n// Format the date for better readability\nlet formattedDate = preferredDate;\nif (preferredDate) {\n  const dateObj = new Date(preferredDate);\n  formattedDate = dateObj.toLocaleDateString('en-US', { \n    weekday: 'long', \n    year: 'numeric', \n    month: 'long', \n    day: 'numeric' \n  });\n}\n\n// Map booking type to readable format\nconst bookingTypeMap = {\n  'social-media': 'Social Media Automation',\n  'sales': 'Sales Automation',\n  'voice': 'AI Voice Assistants',\n  'custom': 'Custom AI Solutions',\n  'not-sure': \"I'm not sure yet\",\n  'initial-consultation': 'Initial Consultation',\n  'follow-up': 'Follow-up Meeting',\n  'demo': 'Product Demo',\n  'strategy-session': 'Strategy Session'\n};\nconst bookingTypeFormatted = bookingTypeMap[bookingType] || bookingType;\n\n// Create start and end datetime for Google Calendar\nlet startDateTime = '';\nlet endDateTime = '';\nlet durationFormatted = '';\n\nif (preferredDate && preferredTime) {\n  // Combine date and time\n  const startDate = new Date(`${preferredDate}T${preferredTime}`);\n  \n  if (isNaN(startDate.getTime())) {\n    throw new Error('Invalid date/time format');\n  }\n  \n  startDateTime = startDate.toISOString();\n  \n  // Calculate end time by adding duration (in minutes)\n  const endDate = new Date(startDate.getTime() + duration * 60000);\n  endDateTime = endDate.toISOString();\n  \n  // Format duration for display\n  if (duration < 60) {\n    durationFormatted = `${duration} minutes`;\n  } else if (duration === 60) {\n    durationFormatted = '1 hour';\n  } else {\n    const hours = Math.floor(duration / 60);\n    const mins = duration % 60;\n    durationFormatted = mins > 0 ? `${hours}.5 hours` : `${hours} hours`;\n  }\n}\n\n// Return formatted data\nreturn {\n  json: {\n    name: name,\n    email: email,\n    phone: phone,\n    bookingType: bookingTypeFormatted,\n    preferredDate: preferredDate,\n    formattedDate: formattedDate,\n    preferredTime: preferredTime,\n    duration: duration,\n    durationFormatted: durationFormatted,\n    eventTitle: eventTitle,\n    message: message,\n    formType: formType,\n    timestamp: timestamp,\n    startDateTime: startDateTime,\n    endDateTime: endDateTime\n  }\n};"
+      },
+      "id": "validate-data",
+      "name": "Validate & Prepare Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "calendarId": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list",
+          "cachedResultName": "primary"
+        },
+        "start": "={{ $json.startDateTime }}",
+        "end": "={{ $json.endDateTime }}",
+        "summary": "=Demo Call - {{ $json.name }}",
+        "description": "=Booking Details:\n\nName: {{ $json.name }}\nEmail: {{ $json.email }}\nPhone: {{ $json.phone }}\nInterest: {{ $json.bookingType }}\n\nMessage:\n{{ $json.message }}\n\n---\nSubmitted: {{ $json.timestamp }}",
+        "location": "Video Call (link to be sent via email)",
+        "attendees": "={{ $json.email }}",
+        "sendUpdates": "all",
+        "additionalFields": {
+          "guestsCanModify": false,
+          "guestsCanInviteOthers": false,
+          "guestsCanSeeOtherGuests": true
+        }
+      },
+      "id": "google-calendar",
+      "name": "Create Google Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1,
+      "position": [680, 300],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "1",
+          "name": "Google Calendar account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fromEmail": "n.c.carter05@gmail.com",
+        "toEmail": "n.c.carter05@gmail.com",
+        "subject": "=New Booking Request - {{ $('Validate & Prepare Data').item.json.bookingType }}",
+        "emailType": "html",
+        "message": "=<html>\n<head>\n  <style>\n    body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }\n    .container { max-width: 600px; margin: 0 auto; padding: 20px; }\n    .header { background-color: #28a745; color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }\n    .content { background-color: #f9f9f9; padding: 20px; border: 1px solid #ddd; }\n    .field { margin-bottom: 15px; }\n    .label { font-weight: bold; color: #28a745; }\n    .value { margin-top: 5px; padding: 10px; background-color: white; border-left: 3px solid #28a745; }\n    .highlight { background-color: #fff3cd; padding: 15px; border-radius: 5px; margin: 20px 0; border-left: 4px solid #ffc107; }\n    .footer { text-align: center; margin-top: 20px; color: #666; font-size: 12px; }\n    .calendar-link { display: inline-block; margin-top: 15px; padding: 10px 20px; background-color: #28a745; color: white; text-decoration: none; border-radius: 5px; }\n  </style>\n</head>\n<body>\n  <div class=\"container\">\n    <div class=\"header\">\n      <h2>📅 New Booking Request</h2>\n      <p>Kings Circle AI Website</p>\n    </div>\n    <div class=\"content\">\n      <div class=\"highlight\">\n        <strong>⏰ Action Required:</strong> A calendar event has been created and invitation sent!\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">👤 Name:</div>\n        <div class=\"value\">{{ $('Validate & Prepare Data').item.json.name }}</div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">📧 Email:</div>\n        <div class=\"value\"><a href=\"mailto:{{ $('Validate & Prepare Data').item.json.email }}\">{{ $('Validate & Prepare Data').item.json.email }}</a></div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">📞 Phone:</div>\n        <div class=\"value\"><a href=\"tel:{{ $('Validate & Prepare Data').item.json.phone }}\">{{ $('Validate & Prepare Data').item.json.phone }}</a></div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">🎯 Booking Type:</div>\n        <div class=\"value\">{{ $('Validate & Prepare Data').item.json.bookingType }}</div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">📆 Scheduled Date & Time:</div>\n        <div class=\"value\">{{ $('Validate & Prepare Data').item.json.preferredDate }} at {{ $('Validate & Prepare Data').item.json.preferredTime }}</div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">💬 Message:</div>\n        <div class=\"value\">{{ $('Validate & Prepare Data').item.json.message }}</div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">🕐 Submitted:</div>\n        <div class=\"value\">{{ $('Validate & Prepare Data').item.json.timestamp }}</div>\n      </div>\n      <div class=\"field\">\n        <div class=\"label\">📅 Calendar Event:</div>\n        <div class=\"value\">\n          Event ID: {{ $json.id }}<br>\n          <a href=\"{{ $json.htmlLink }}\" class=\"calendar-link\">View in Google Calendar</a>\n        </div>\n      </div>\n    </div>\n    <div class=\"footer\">\n      <p>This is an automated notification from Kings Circle AI booking form.</p>\n      <p>The client has received a calendar invitation at their email address.</p>\n    </div>\n  </div>\n</body>\n</html>",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Email Notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [900, 300],
+      "credentials": {
+        "smtp": {
+          "id": "1",
+          "name": "Gmail SMTP"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"success\": true, \"message\": \"Booking request submitted successfully. Calendar invitation sent!\", \"eventId\": $('Create Google Calendar Event').item.json.id, \"timestamp\": $('Validate & Prepare Data').item.json.timestamp } }}"
+      },
+      "id": "success-response",
+      "name": "Success Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the error for debugging\nconst error = $json.error || $input.item.error || 'Unknown error';\nconst errorMessage = error.message || error;\n\nconsole.error('Booking form error:', errorMessage);\n\nreturn {\n  json: {\n    error: errorMessage,\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "log-error",
+      "name": "Log Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 400,
+        "responseBody": "={{ { \"success\": false, \"error\": $json.error || \"Failed to process booking request\", \"timestamp\": $json.timestamp } }}"
+      },
+      "id": "error-response",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 500]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate & Prepare Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Prepare Data": {
+      "main": [
+        [
+          {
+            "node": "Create Google Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Google Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Send Email Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email Notification": {
+      "main": [
+        [
+          {
+            "node": "Success Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error": {
+      "main": [
+        [
+          {
+            "node": "Error Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2025-11-09T00:00:00.000Z",
+  "versionId": "1"
+}
