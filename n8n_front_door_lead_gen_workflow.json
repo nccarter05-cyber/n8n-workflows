@@ -1,0 +1,365 @@
+{
+  "name": "Lead Sourcing — Front Door (full: source + fan-out)",
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "nodes": [
+    {
+      "id": "schedule",
+      "name": "Schedule (weekly)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-1120, 320],
+      "parameters": {
+        "rule": {
+          "interval": [
+            { "field": "weeks", "triggerAtDay": [1], "triggerAtHour": 6 }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pickTargets",
+      "name": "Pick Targets",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-900, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with run as (\n  select now() as run_start\n), next_niche as (\n  select niche\n  from sourcing.scrape_targets\n  where active = true\n  group by niche\n  order by max(last_run_at) asc nulls first, niche asc\n  limit 1\n)\nselect r.run_start, t.id, t.niche, t.location, t.state\nfrom sourcing.scrape_targets t\ncross join run r\nwhere t.active = true\n  and t.niche = (select niche from next_niche)\norder by t.last_run_at asc nulls first, t.times_run asc, t.id\nlimit 85;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "loop",
+      "name": "Loop Over Items",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [-680, 320],
+      "parameters": { "options": {} }
+    },
+    {
+      "id": "apify",
+      "name": "Apify Google Maps",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-440, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/compass~crawler-google-places/run-sync-get-dataset-items",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"searchStringsArray\": [\"{{ $json.niche }} {{ $json.location }}\"],\n  \"maxCrawledPlacesPerSearch\": 40,\n  \"language\": \"en\",\n  \"skipClosedPlaces\": true,\n  \"scrapePlaceDetailPage\": false,\n  \"maximumLeadsEnrichmentRecords\": 0\n}",
+        "options": { "response": { "response": { "neverError": true } }, "timeout": 300000 }
+      },
+      "credentials": {
+        "httpQueryAuth": { "id": "REPLACE_APIFY", "name": "Apify token (query auth)" }
+      }
+    },
+    {
+      "id": "firecrawl",
+      "name": "Firecrawl Yellow Pages",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-440, 440],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v1/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"url\": \"https://www.yellowpages.com/search?search_terms={{ encodeURIComponent($json.niche) }}&geo_location_terms={{ encodeURIComponent($json.location) }}\",\n  \"formats\": [\"json\"],\n  \"onlyMainContent\": true,\n  \"waitFor\": 1500,\n  \"jsonOptions\": {\n    \"prompt\": \"Extract every business listing shown on this Yellow Pages search results page.\",\n    \"schema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"businesses\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": { \"type\": \"string\" },\n              \"phone\": { \"type\": \"string\" },\n              \"website\": { \"type\": \"string\" },\n              \"address\": { \"type\": \"string\" },\n              \"city\": { \"type\": \"string\" },\n              \"state\": { \"type\": \"string\" },\n              \"zip\": { \"type\": \"string\" },\n              \"category\": { \"type\": \"string\" },\n              \"rating\": { \"type\": \"number\" },\n              \"review_count\": { \"type\": \"number\" }\n            }\n          }\n        }\n      }\n    }\n  }\n}",
+        "options": { "response": { "response": { "neverError": true } }, "timeout": 120000 }
+      },
+      "credentials": {
+        "httpHeaderAuth": { "id": "REPLACE_FC", "name": "Firecrawl (Bearer)" }
+      }
+    },
+    {
+      "id": "normMaps",
+      "name": "Normalize & Filter Maps",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-220, 200],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const t = $('Loop Over Items').first().json;\nconst niche = t.niche, location = t.location, state = t.state || null, target_id = t.id;\n\nfunction canonPhone(raw){\n  if(!raw) return null;\n  let d = String(raw).replace(/\\D/g,'');\n  if(d.length===11 && d[0]==='1') d = d.slice(1);\n  return d.length>=10 ? d.slice(-10) : null;\n}\nconst CHAIN = /\\b(mcdonald|starbucks|subway|walmart|domino|pizza hut|kfc|burger king|taco bell|wendy|dunkin|7-eleven|cvs|walgreens|home depot|lowe'?s|autozone|jiffy lube|midas|meineke|jackson hewitt|h&r block|great clips|supercuts)\\b/i;\n\nconst out = [];\nfor(const it of items){\n  const p = it.json || {};\n  const phone = canonPhone(p.phone || p.phoneUnformatted);\n  if(!phone) continue;\n  const rating = (p.totalScore!=null) ? Number(p.totalScore) : null;\n  if(rating!=null && rating < 3.5) continue;\n  const reviews = (p.reviewsCount!=null) ? Number(p.reviewsCount) : null;\n  if(reviews!=null && (reviews < 10 || reviews > 150)) continue;\n  const name = p.title || null;\n  if(name && CHAIN.test(name)) continue;\n  const website = p.website || null;\n  out.push({ json: {\n    business: {\n      name, phone, phone_raw: (p.phone || p.phoneUnformatted || null), website,\n      category: p.categoryName || null, niche,\n      address: p.address || null, city: p.city || location, state: p.state || state,\n      postal: p.postalCode || null, rating, review_count: reviews,\n      place_id: p.placeId || null,\n      lat: (p.location && p.location.lat!=null) ? p.location.lat : null,\n      lng: (p.location && p.location.lng!=null) ? p.location.lng : null\n    },\n    source: 'google_maps',\n    source_url: p.url || null,\n    niche, location, target_id, no_website: !website\n  }});\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "normYp",
+      "name": "Normalize & Filter YP",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-220, 440],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const t = $('Loop Over Items').first().json;\nconst niche = t.niche, location = t.location, state = t.state || null, target_id = t.id;\nfunction canonPhone(raw){ if(!raw) return null; let d=String(raw).replace(/\\D/g,''); if(d.length===11&&d[0]==='1')d=d.slice(1); return d.length>=10?d.slice(-10):null; }\nconst CHAIN = /\\b(mcdonald|starbucks|subway|walmart|domino|pizza hut|kfc|burger king|taco bell|wendy|dunkin|7-eleven|cvs|walgreens|home depot|lowe'?s|autozone|jiffy lube|midas|meineke)\\b/i;\nconst resp = (items[0] && items[0].json) ? items[0].json : {};\nconst data = (resp.data && resp.data.json) ? resp.data.json : (resp.json || resp.data || {});\nconst list = Array.isArray(data.businesses) ? data.businesses : (Array.isArray(data) ? data : []);\nconst ypUrl = 'https://www.yellowpages.com/search?search_terms=' + encodeURIComponent(niche) + '&geo_location_terms=' + encodeURIComponent(location);\nconst out = [];\nfor(const b of list){\n  const phone = canonPhone(b.phone);\n  if(!phone) continue;\n  const name = b.name || null;\n  if(name && CHAIN.test(name)) continue;\n  const rating = (b.rating!=null) ? Number(b.rating) : null;\n  if(rating!=null && rating < 3.5) continue;\n  const reviews = (b.review_count!=null) ? Number(b.review_count) : null;\n  if(reviews!=null && (reviews<10||reviews>150)) continue;\n  const website = b.website || null;\n  out.push({ json: {\n    business: {\n      name, phone, phone_raw: b.phone || null, website,\n      category: b.category || (Array.isArray(b.categories)?b.categories.join(', '):null), niche,\n      address: b.address || b.street || null, city: b.city || location, state: b.state || state,\n      postal: b.zip || b.postal || null, rating, review_count: reviews,\n      place_id: null, lat: null, lng: null\n    },\n    source: 'yellow_pages', source_url: ypUrl,\n    niche, location, target_id, no_website: !website\n  }});\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "merge",
+      "name": "Merge Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [0, 320],
+      "parameters": { "mode": "append" },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "getRunningInserted",
+      "name": "Get Running Inserted",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [140, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select coalesce(sum(inserted),0)::int as running_inserted\nfrom sourcing.scrape_runs\nwhere run_at >= $1::timestamptz;",
+        "options": {
+          "queryReplacement": "={{ [$('Loop Over Items').first().json.run_start] }}"
+        }
+      },
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "capToQuota",
+      "name": "Cap to Quota",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 320],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const runningInserted = (items[0] && items[0].json && items[0].json.running_inserted) || 0;\nconst QUOTA = 120;\nconst remaining = QUOTA - runningInserted;\nconst merged = $('Merge Sources').all();\nif (remaining <= 0) return [];\nreturn merged.slice(0, remaining);"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "rpc",
+      "name": "Upsert (RPC)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [540, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select business_id, action,\n  $2 as source, $3 as niche, $4 as location, $5::uuid as target_id\nfrom sourcing.upsert_business_with_merge($1::jsonb, $2::text, $6, NULL, NULL);",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.business), $json.source, $json.niche, $json.location, $json.target_id, $json.source_url || null] }}"
+        }
+      },
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "tally",
+      "name": "Tally per Source",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [760, 320],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const t = $('Loop Over Items').first().json;\nconst by = {};\nfor(const it of items){\n  const r = it.json || {};\n  const s = r.source || 'unknown';\n  if(!by[s]) by[s] = {found:0, inserted:0, merged:0};\n  by[s].found++;\n  if(r.action==='inserted') by[s].inserted++;\n  else if(r.action==='merged') by[s].merged++;\n}\nconst out = [];\nfor(const s of Object.keys(by)){\n  const c = by[s];\n  out.push({ json: { target_id: t.id, niche: t.niche, location: t.location, source: s, found: c.found, inserted: c.inserted, merged: c.merged, deduped: 0, status: 'success' } });\n}\nif(out.length===0){\n  out.push({ json: { target_id: t.id, niche: t.niche, location: t.location, source: 'google_maps', found: 0, inserted: 0, merged: 0, deduped: 0, status: 'empty' } });\n}\nreturn out;"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "logRuns",
+      "name": "Log Runs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [980, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into sourcing.scrape_runs\n  (target_id, niche, location, source, found, inserted, merged, deduped, status)\nvalues ($1::uuid, $2, $3, $4, $5::int, $6::int, $7::int, $8::int, $9);",
+        "options": {
+          "queryReplacement": "={{ [$json.target_id, $json.niche, $json.location, $json.source, $json.found, $json.inserted, $json.merged, $json.deduped, $json.status] }}"
+        }
+      },
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "metaOnce",
+      "name": "Target Meta (once)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1200, 320],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: $('Loop Over Items').first().json }];"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "advance",
+      "name": "Advance Target",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [1420, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update sourcing.scrape_targets\nset times_run = times_run + 1, last_run_at = now()\nwhere id = $1::uuid;",
+        "options": {
+          "queryReplacement": "={{ [$json.id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "checkQuota",
+      "name": "Check Quota",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [1640, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select coalesce(sum(inserted),0)::int as running_inserted\nfrom sourcing.scrape_runs\nwhere run_at >= $1::timestamptz;",
+        "options": {
+          "queryReplacement": "={{ [$('Loop Over Items').first().json.run_start] }}"
+        }
+      },
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "quotaMet",
+      "name": "Quota Met?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1860, 320],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "quotaCheck",
+              "leftValue": "={{ $json.running_inserted }}",
+              "rightValue": 120,
+              "operator": { "type": "number", "operation": "gte" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fanCold",
+      "name": "Fan-out: Cold Call",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-440, 620],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with new_leads as (\n  select b.id, b.name, b.phone, b.website, b.address, b.niche,\n         b.rating, b.review_count, b.place_id, b.lat, b.lng\n  from sourcing.businesses b\n  where (b.destinations is null or 'cold_call' = any (b.destinations))\n    and b.phone is not null\n    and not exists (select 1 from cold_call.leads l where l.sourcing_id = b.id)\n    and right(regexp_replace(b.phone, '\\D', '', 'g'), 10) not in (\n      select right(regexp_replace(l.phone, '\\D', '', 'g'), 10)\n      from cold_call.leads l where l.phone is not null\n    )\n),\nnew_list as materialized (\n  select cold_call.rotate_active_list(\n    'Front Door - ' || to_char(now(), 'YYYY-MM-DD') || ' (auto)',\n    'google-maps',\n    '4ab45b64-32cb-49f1-b97c-5fa7e774f5da'\n  ) as id\n  where exists (select 1 from new_leads)\n),\nins as (\n  insert into cold_call.leads (\n    list_id, owner_id, status, name, company, phone, website, address,\n    source, industry, priority, tags, review_count, rating, place_id, lat, lng, sourcing_id\n  )\n  select\n    (select id from new_list), '4ab45b64-32cb-49f1-b97c-5fa7e774f5da', 'new',\n    '', n.name, n.phone, n.website, n.address,\n    n.niche, n.niche,\n    case when n.website is null then 'high' else 'medium' end,\n    case when n.website is null then array['doesn''t have a website'] else '{}'::text[] end,\n    n.review_count, n.rating, n.place_id, n.lat, n.lng, n.id\n  from new_leads n\n  on conflict (place_id) where place_id is not null do nothing\n  returning sourcing_id\n)\nselect count(*)::int as cold_call_inserted from ins;",
+        "options": {}
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "fanOut",
+      "name": "Fan-out: Outreach DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-220, 620],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with new_biz as (\n  select b.*\n  from sourcing.businesses b\n  where (b.destinations is null or 'outreach' = any (b.destinations))\n    and not exists (select 1 from lead_gen.businesses g where g.sourcing_id = b.id)\n)\nselect\n  b.id as sourcing_id,\n  r.business_id as lead_gen_id,\n  b.name, b.phone, b.website, b.category,\n  b.niche as sub_niche,\n  b.address, b.city, b.state, b.postal,\n  b.rating, b.review_count,\n  'new' as status,\n  array_to_string(b.sources, ',') as sources,\n  to_char(now(), 'YYYY-MM-DD\"T\"HH24:MI:SS') as added_at\nfrom new_biz b\ncross join lateral lead_gen.upsert_business_with_merge(\n  jsonb_build_object(\n    'sourcing_id', b.id::text, 'name', b.name, 'phone', b.phone, 'phone_raw', b.phone_raw,\n    'website', b.website, 'category', b.category, 'niche', b.niche, 'sub_niche', b.niche,\n    'address', b.address, 'city', b.city, 'state', b.state, 'postal', b.postal,\n    'rating', b.rating::text, 'review_count', b.review_count::text\n  ),\n  coalesce(b.sources[1], 'google_maps')\n) r;",
+        "options": {}
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": { "id": "REPLACE_PG", "name": "Supabase KC (service role)" }
+      }
+    },
+    {
+      "id": "appendSheet",
+      "name": "Append to Call Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [0, 620],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "1jfwaT-IV1fQvnATxmaRBFrt1EWTC6RuWbCAHdHyOVfo"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Untitled"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": { "id": "REPLACE_GS", "name": "Google Sheets (KC)" }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule (weekly)": { "main": [[{ "node": "Pick Targets", "type": "main", "index": 0 }]] },
+    "Pick Targets": { "main": [[{ "node": "Loop Over Items", "type": "main", "index": 0 }]] },
+    "Loop Over Items": {
+      "main": [
+        [{ "node": "Fan-out: Cold Call", "type": "main", "index": 0 }],
+        [
+          { "node": "Apify Google Maps", "type": "main", "index": 0 },
+          { "node": "Firecrawl Yellow Pages", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Apify Google Maps": { "main": [[{ "node": "Normalize & Filter Maps", "type": "main", "index": 0 }]] },
+    "Firecrawl Yellow Pages": { "main": [[{ "node": "Normalize & Filter YP", "type": "main", "index": 0 }]] },
+    "Normalize & Filter Maps": { "main": [[{ "node": "Merge Sources", "type": "main", "index": 0 }]] },
+    "Normalize & Filter YP": { "main": [[{ "node": "Merge Sources", "type": "main", "index": 1 }]] },
+    "Merge Sources": { "main": [[{ "node": "Get Running Inserted", "type": "main", "index": 0 }]] },
+    "Get Running Inserted": { "main": [[{ "node": "Cap to Quota", "type": "main", "index": 0 }]] },
+    "Cap to Quota": { "main": [[{ "node": "Upsert (RPC)", "type": "main", "index": 0 }]] },
+    "Upsert (RPC)": { "main": [[{ "node": "Tally per Source", "type": "main", "index": 0 }]] },
+    "Tally per Source": { "main": [[{ "node": "Log Runs", "type": "main", "index": 0 }]] },
+    "Log Runs": { "main": [[{ "node": "Target Meta (once)", "type": "main", "index": 0 }]] },
+    "Target Meta (once)": { "main": [[{ "node": "Advance Target", "type": "main", "index": 0 }]] },
+    "Advance Target": { "main": [[{ "node": "Check Quota", "type": "main", "index": 0 }]] },
+    "Check Quota": { "main": [[{ "node": "Quota Met?", "type": "main", "index": 0 }]] },
+    "Quota Met?": {
+      "main": [
+        [{ "node": "Fan-out: Cold Call", "type": "main", "index": 0 }],
+        [{ "node": "Loop Over Items", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fan-out: Cold Call": { "main": [[{ "node": "Fan-out: Outreach DB", "type": "main", "index": 0 }]] },
+    "Fan-out: Outreach DB": { "main": [[{ "node": "Append to Call Sheet", "type": "main", "index": 0 }]] }
+  }
+}
